@@ -1,6 +1,7 @@
 """Render Tempo's window offscreen with a test song and save screenshots (used in CI)."""
 import os
 import sys
+import json
 import tempfile
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -60,7 +61,10 @@ for name in ('Drums', 'Guitar', 'Piano', 'Vocal'):
     w.lib.create_collection(name)
 w.refresh_sidebar()
 w.refresh()
-s = w.lib.get(w.lib.songs('all', 'Black')[0]['id'])
+_sid = w.lib.songs('all', 'Black')[0]['id']
+w.lib.update(_sid, stems=json.dumps(['vocals', 'drums', 'bass', 'other']))
+w.refresh()
+s = w.lib.get(_sid)
 w._pending = (s, False)
 w.load_token = 1
 a = audio.decode(s['path'], w.player.sr)

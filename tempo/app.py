@@ -47,6 +47,8 @@ QPushButton:hover {{ background: #36312e; }}
 QPushButton:checked, QPushButton#accent {{ background: {ACC}; border-color: {ACC}; color: white; }}
 QPushButton:disabled {{ color: #6f685f; }}
 QPushButton#loopOn:checked {{ background: {LOOP}; border-color: {LOOP}; color: #0d1b22; }}
+QPushButton#badge {{ background: rgba(76, 201, 240, 0.14); border: 1px solid {LOOP}; border-radius: 11px; color: {LOOP}; font-size: 12px; font-weight: 600; padding: 2px 9px; min-height: 0; }}
+QPushButton#badge:hover {{ background: rgba(76, 201, 240, 0.28); }}
 QPushButton#play {{ background: {ACC}; border: 0; border-radius: 26px; min-width: 52px; max-width: 52px; min-height: 52px; max-height: 52px; padding: 0; }}
 QPushButton#play:hover {{ background: #de2a5d; }}
 QPushButton#play:pressed {{ background: #a01240; }}
@@ -120,6 +122,12 @@ def make_icon(kind, color, size=48):
         w = s * 0.15
         for x in (0.29, 0.56):
             p.drawRoundedRect(QRectF(s * x, s * 0.24, w, s * 0.52), w * 0.3, w * 0.3)
+    elif kind == 'stems':  # stacked layers: a song split into its instruments
+        p.setPen(Qt.NoPen)
+        for i, (col, w) in enumerate(((LOOP, 0.80), (ACC, 0.62), (INK, 0.72))):
+            p.setBrush(QColor(col))
+            y = s * (0.16 + i * 0.27)
+            p.drawRoundedRect(QRectF(s * 0.10, y, s * w, s * 0.17), s * 0.08, s * 0.08)
     else:  # 'back' / 'fwd': circular arrow with a 5 inside
         back = kind == 'back'
         pen = QPen(c, s * 0.075)
@@ -149,6 +157,28 @@ def _size(n):
         if n < 1024 or unit == 'GB':
             return ('%d %s' % (n, unit)) if unit == 'bytes' else ('%.1f %s' % (n, unit))
         n /= 1024.0
+
+
+def stem_names(song):
+    try:
+        names = json.loads(song.get('stems') or '[]') if song else []
+    except ValueError:
+        names = []
+    return names if isinstance(names, list) else []
+
+
+def stem_list_text(names):
+    return ', '.join(STEM_LABELS.get(n, n.title()) for n in names)
+
+
+_STEMS_ICON = None
+
+
+def stems_icon():
+    global _STEMS_ICON
+    if _STEMS_ICON is None:
+        _STEMS_ICON = make_icon('stems', INK, 16)
+    return _STEMS_ICON
 
 
 def data_dir():
@@ -348,8 +378,12 @@ class SongModel(QAbstractTableModel):
                 return QColor('#6f675d')
             if c == 0 and r['favorite']:
                 return QColor('#ff4d6d')
+        if role == Qt.DecorationRole and c == 1 and stem_names(r):
+            return stems_icon()
         if role == Qt.ToolTipRole and r['_missing']:
             return 'File not found: ' + r['path']
+        if role == Qt.ToolTipRole and c == 1 and stem_names(r):
+            return 'Split into instruments: ' + stem_list_text(stem_names(r))
         if role == Qt.TextAlignmentRole and c in (3, 4):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.FontRole and r['id'] == self.playing_id:
@@ -876,9 +910,20 @@ class MainWindow(QMainWindow):
         head = QHBoxLayout()
         tv = QVBoxLayout()
         tv.setSpacing(0)
+        trow = QHBoxLayout()
+        trow.setSpacing(10)
         self.title_lbl = QLabel('No song loaded', objectName='title')
+        trow.addWidget(self.title_lbl)
+        self.stems_badge = QPushButton(objectName='badge')
+        self.stems_badge.setIcon(make_icon('stems', LOOP, 16))
+        self.stems_badge.setIconSize(QSize(14, 14))
+        self.stems_badge.setCursor(Qt.PointingHandCursor)
+        self.stems_badge.clicked.connect(self._show_instruments)
+        self.stems_badge.hide()
+        trow.addWidget(self.stems_badge, 0, Qt.AlignVCenter)
+        trow.addStretch(1)
         self.sub_lbl = QLabel('Double-click a song to open it.', objectName='soft')
-        tv.addWidget(self.title_lbl)
+        tv.addLayout(trow)
         tv.addWidget(self.sub_lbl)
         head.addLayout(tv, 1)
         self.engine_lbl = QLabel('', objectName='soft')
@@ -1851,7 +1896,17 @@ class MainWindow(QMainWindow):
         self.title_lbl.setText(s['title'] or 'Untitled')
         bits = [x for x in (s['artist'], s['key'], ('%g BPM' % s['bpm']) if s['bpm'] else '', s['tags']) if x]
         self.sub_lbl.setText('  ·  '.join(bits) or os.path.basename(s['path']))
+        names = list(self.stems) if self.stems else stem_names(s)
+        self.stems_badge.setVisible(bool(names))
+        if names:
+            self.stems_badge.setText('%d instruments' % len(names))
+            self.stems_badge.setToolTip('Split into %s. Click to open the mixer.' % stem_list_text(names))
         self._update_player_ui()
+
+    def _show_instruments(self):
+        if not self.ly_btn.isChecked():
+            self.ly_btn.setChecked(True)
+        self.side_tabs.setCurrentIndex(1)
 
     # ---------- transport ----------
     def toggle(self):
@@ -2130,9 +2185,12 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         self.lib.update(self.song['id'], stems='')
+        self.song = self.lib.get(self.song['id'])
         self.stems = {}
         self.player.set_stems({})
         self._build_stems_ui()
+        self._update_title()
+        self.refresh()
 
     def install_addon(self):
         if getattr(self, '_addon_busy', False):
