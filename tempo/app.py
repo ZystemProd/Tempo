@@ -171,14 +171,19 @@ def stem_list_text(names):
     return ', '.join(STEM_LABELS.get(n, n.title()) for n in names)
 
 
-_STEMS_ICON = None
+_ICONS = {}
 
 
-def stems_icon():
-    global _STEMS_ICON
-    if _STEMS_ICON is None:
-        _STEMS_ICON = make_icon('stems', INK, 16)
-    return _STEMS_ICON
+def stems_icon(split=True):
+    """The split icon, or an empty one of the same size so all titles line up."""
+    if split not in _ICONS:
+        if split:
+            _ICONS[split] = make_icon('stems', INK, 16)
+        else:
+            pm = QPixmap(16, 16)
+            pm.fill(Qt.transparent)
+            _ICONS[split] = QIcon(pm)
+    return _ICONS[split]
 
 
 def data_dir():
@@ -378,8 +383,8 @@ class SongModel(QAbstractTableModel):
                 return QColor('#6f675d')
             if c == 0 and r['favorite']:
                 return QColor('#ff4d6d')
-        if role == Qt.DecorationRole and c == 1 and stem_names(r):
-            return stems_icon()
+        if role == Qt.DecorationRole and c == 1:
+            return stems_icon(bool(stem_names(r)))
         if role == Qt.ToolTipRole and r['_missing']:
             return 'File not found: ' + r['path']
         if role == Qt.ToolTipRole and c == 1 and stem_names(r):
