@@ -12,9 +12,9 @@ import time
 import numpy as np
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QProcess, QSettings,
                             QSortFilterProxyModel, QStandardPaths, Qt, QTimer, Signal, QMimeData, QByteArray)
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QUrl
 from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap, QPolygonF, QShortcut, QBrush, QDrag, QFontMetrics)
+                           QPen, QPixmap, QPolygonF, QShortcut, QBrush, QDesktopServices, QDrag, QFontMetrics)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -202,6 +202,14 @@ def reveal(path):
             subprocess.Popen(['xdg-open', os.path.dirname(path)])
     except Exception:
         pass
+
+
+def open_folder(path):
+    """Open a folder in Explorer (Windows) or Finder (Mac)."""
+    if path and os.path.isdir(path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        return True
+    return False
 
 
 class Bus(QObject):
@@ -1729,6 +1737,8 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         if len(rows) == 1:
             m.addAction('Show file in folder', lambda: reveal(rows[0]['path']))
+            if stem_names(rows[0]):
+                m.addAction('Show separated instruments', lambda: self._open_stems_folder(ids[0]))
         m.addAction('Remove from library', lambda: self.remove_songs(ids))
         m.exec(self.table.viewport().mapToGlobal(pt))
 
@@ -2158,9 +2168,20 @@ class MainWindow(QMainWindow):
             self.stem_rows[name] = (mute, solo, sl)
         grid.setColumnStretch(3, 1)
         L.addLayout(grid)
-        again = QPushButton('Delete separated parts', clicked=self._delete_stems)
-        L.addWidget(again, 0, Qt.AlignLeft)
+        btns = QHBoxLayout()
+        where = QPushButton('Open file location', clicked=self._open_stems_folder)
+        where.setToolTip('Show the separated tracks (one audio file per instrument) in %s'
+                         % ('Finder' if sys.platform == 'darwin' else 'Explorer'))
+        btns.addWidget(where)
+        btns.addWidget(QPushButton('Delete separated parts', clicked=self._delete_stems))
+        btns.addStretch(1)
+        L.addLayout(btns)
         L.addStretch(1)
+
+    def _open_stems_folder(self, sid=None):
+        sid = sid or (self.song['id'] if self.song else None)
+        if sid is None or not open_folder(self._stem_dir(sid)):
+            self.status('The separated tracks for this song were not found.')
 
     def _stem_touched(self, *_):
         if not self.use_stems.isChecked():
