@@ -62,6 +62,14 @@ Player (double-click a song)
     (strong rubato) can throw it off.
   - Count-in: one bar of clicks before the music starts, either only when you
     press play or also before every loop repeat.
+  - Sections: coloured markers above the waveform (Intro, Verse, Chorus,
+    Bridge, ...). With timed lyrics they are worked out from the lyrics
+    (words that come back = chorus); otherwise from the music itself, shown
+    as A, B, C (parts that sound alike share a letter).
+    Click a section to play from it, double-click to loop it, drag a marker
+    to move it, right-click to rename, delete or add markers, or to go back
+    to the automatic sections. Your changes are saved and synced.
+    Page Up / Page Down jump to the previous / next section.
   - Loop: Set A / Set B, or drag across the waveform.
   - Each song opens at 100% speed, original pitch and no loop.
   - "Save track..." writes MP3/WAV/M4A/FLAC at the current speed and
