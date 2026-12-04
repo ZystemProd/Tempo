@@ -10,7 +10,7 @@ import numpy as np
 
 from .audio import decode
 
-VERSION = 2  # 2: bass check against clicking on the off-beat
+VERSION = 3  # 2: bass check against clicking on the off-beat; 3: song sections
 SR = 22050
 N_FFT = 2048
 HOP = 512
@@ -248,6 +248,72 @@ def _downbeat(beats, S, C):
     return int(np.argmax(sc))
 
 
+def _segments(S, C, beats, down):
+    """Song sections from the audio: where the harmony and sound change (novelty in a
+    self-similarity matrix of beat-synchronous features), snapped to bar starts; parts that
+    sound alike get the same letter. Returns [{'t': seconds, 'label': 'A'}, ...]."""
+    nb = len(beats)
+    if nb < 32:
+        return []
+    M = S @ _mel_bands()
+    T = np.log1p(1000.0 * M / (M.max() + 1e-9))
+    Cn = C / (np.linalg.norm(C, axis=1, keepdims=True) + 1e-9)
+    edges = np.r_[beats, beats[-1] + int(np.median(np.diff(beats)))]
+    edges = np.clip(edges, 0, len(S) - 1)
+    ch = np.array([Cn[a:max(a + 1, b)].mean(axis=0) for a, b in zip(edges[:-1], edges[1:])])
+    tb = np.array([T[a:max(a + 1, b)].mean(axis=0) for a, b in zip(edges[:-1], edges[1:])])
+    tb = (tb - tb.mean(axis=0)) / (tb.std(axis=0) + 1e-6)
+    unit = lambda X: X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+    F = np.hstack([unit(ch), 0.8 * unit(tb)])
+    k = np.ones(4) / 4  # smooth over a bar so single beats don't matter
+    F = np.vstack([np.convolve(F[:, j], k, mode='same') for j in range(F.shape[1])]).T
+    F = unit(F)
+    SSM = F @ F.T
+    L = 16 if nb >= 96 else 8
+    g = np.exp(-0.5 * (np.linspace(-1.5, 1.5, 2 * L)) ** 2)
+    K = np.outer(g, g) * np.outer(np.r_[-np.ones(L), np.ones(L)], np.r_[-np.ones(L), np.ones(L)])
+    P = np.pad(SSM, L, mode='edge')
+    nov = np.array([np.sum(K * P[i:i + 2 * L, i:i + 2 * L]) for i in range(nb)])
+    nov = np.maximum(nov, 0)
+    if nov.max() <= 0:
+        return [{'t': 0.0, 'label': 'A'}]
+    nov /= nov.max()
+    cand = [i for i in range(4, nb - 4) if nov[i] == nov[max(0, i - 6):i + 7].max() and nov[i] > 0.25]
+    dur_s = (beats[-1] - beats[0]) / FPS
+    limit = max(2, int(dur_s / 14))
+    chosen = []
+    for i in sorted(cand, key=lambda i: -nov[i]):
+        if all(abs(i - j) >= 8 for j in chosen):
+            chosen.append(i)
+        if len(chosen) >= limit:
+            break
+    bars = [i for i in range(nb) if (i - down) % 4 == 0]
+    snapped = []
+    for i in sorted(chosen):
+        j = min(bars, key=lambda b: abs(b - i)) if bars else i
+        j = j if abs(j - i) <= 2 else i
+        if j > 0 and (not snapped or j - snapped[-1] >= 8):
+            snapped.append(j)
+    bounds = [0] + snapped + [nb]
+    means = [unit(F[a:b].mean(axis=0, keepdims=True))[0] for a, b in zip(bounds[:-1], bounds[1:])]
+    labels, protos = [], []
+    for m in means:
+        sims = [float(m @ p) for p in protos]
+        if sims and max(sims) > 0.92:
+            labels.append(int(np.argmax(sims)))
+        else:
+            protos.append(m)
+            labels.append(len(protos) - 1)
+    times = (beats * HOP + N_FFT / 2) / SR
+    out = []
+    for n, (a, lab) in enumerate(zip(bounds[:-1], labels)):
+        name = chr(ord('A') + lab) if lab < 26 else 'Z'
+        t = 0.0 if n == 0 else round(float(times[a]), 2)
+        if not out or out[-1]['label'] != name:
+            out.append({'t': t, 'label': name})
+    return out
+
+
 def analyze_audio(mono, sr=SR):
     """mono: float32 array at SR. Returns dict(version, bpm, key, key_conf, beats, downbeat)."""
     if sr != SR:
@@ -265,8 +331,12 @@ def analyze_audio(mono, sr=SR):
     key, key_r, key_conf = _key(_key_chroma(np.asarray(mono, dtype=np.float32)))
     down = _downbeat(beats, S, C)
     times = (beats * HOP + N_FFT / 2) / SR
+    try:
+        segs = _segments(S, C, beats, down)
+    except Exception:
+        segs = []
     return {'version': VERSION, 'bpm': round(bpm, 1), 'key': key, 'key_conf': round(key_conf, 3),
-            'beats': [round(float(t), 3) for t in times], 'downbeat': down}
+            'beats': [round(float(t), 3) for t in times], 'downbeat': down, 'segments': segs}
 
 
 def analyze(path):

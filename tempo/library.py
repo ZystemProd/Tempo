@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS collection_songs(
 """
 
 EDITABLE = {'title', 'artist', 'album', 'duration', 'favorite', 'bpm', 'key', 'tags', 'notes',
-            'speed', 'semis', 'loops', 'stems', 'lyrics', 'analysis', 'last_played', 'play_count', 'path'}
+            'speed', 'semis', 'loops', 'stems', 'lyrics', 'analysis', 'sections', 'last_played', 'play_count', 'path'}
 
 
 class Library:
@@ -49,7 +49,7 @@ class Library:
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute('PRAGMA table_info(songs)')}
         for col, decl in (('lyrics', "TEXT DEFAULT ''"), ('analysis', "TEXT DEFAULT ''"),
-                          ('uid', 'TEXT'), ('modified', 'REAL DEFAULT 0')):
+                          ('uid', 'TEXT'), ('modified', 'REAL DEFAULT 0'), ('sections', "TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute('ALTER TABLE songs ADD COLUMN %s %s' % (col, decl))
         ccols = {r[1] for r in self.db.execute('PRAGMA table_info(collections)')}

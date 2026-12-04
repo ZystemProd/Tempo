@@ -63,6 +63,11 @@ w.refresh_sidebar()
 w.refresh()
 _sid = w.lib.songs('all', 'Black')[0]['id']
 w.lib.update(_sid, stems=json.dumps(['vocals', 'drums', 'bass', 'other']))
+w.lib.update(_sid, sections=json.dumps({'edited': True, 'items': [
+    {'t': 0, 'name': 'Intro'}, {'t': 12, 'name': 'Verse 1'}, {'t': 34, 'name': 'Pre-chorus'},
+    {'t': 44, 'name': 'Chorus'}, {'t': 66, 'name': 'Verse 2'}, {'t': 88, 'name': 'Pre-chorus'},
+    {'t': 98, 'name': 'Chorus'}, {'t': 120, 'name': 'Bridge'}, {'t': 140, 'name': 'Chorus'},
+    {'t': 176, 'name': 'Outro'}]}))
 w.refresh()
 s = w.lib.get(_sid)
 w._pending = (s, False)

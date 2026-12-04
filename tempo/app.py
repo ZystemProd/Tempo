@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from . import __version__, addons, analysis, audio, lyrics, updater
+from . import sections as sections_mod
 from .sync import SyncFolder, resolve_root
 from .library import Library
 from .player import Player, render_offline
@@ -232,20 +233,33 @@ class Bus(QObject):
 
 # ---------------------------------------------------------------- waveform
 class Waveform(QWidget):
+    """The song's waveform with playhead and loop, plus a strip of section markers on top:
+    click a section to play from it, double-click to loop it, drag a marker to move it,
+    right-click for rename / delete / add."""
     seek = Signal(float)
     loop_selected = Signal(float, float)
+    section_clicked = Signal(int)
+    section_loop = Signal(int)
+    section_moved = Signal(int, float)
+    section_menu = Signal(int, float, object)
+    STRIP = 22
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(84)
-        self.setMaximumHeight(120)
+        self.setMinimumHeight(104)
+        self.setMaximumHeight(140)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
         self.peaks = None
         self.dur = 0.0
         self.pos = 0.0
         self.loop = (None, None, False)
         self.drag = None
+        self.sections = []
+        self.sec_source = ''
+        self._pills = []
+        self._sdrag = None
         self.setToolTip('Click to jump. Drag to choose a passage to loop.')
 
     def set_data(self, peaks, dur):
@@ -260,23 +274,83 @@ class Waveform(QWidget):
         self.loop = (a, b, on)
         self.update()
 
+    def set_sections(self, items, source=''):
+        self.sections = sorted(items or [], key=lambda d: d['t'])
+        self.sec_source = source
+        self.update()
+
     def _t(self, x):
         return max(0.0, min(1.0, x / max(1, self.width()))) * self.dur
 
+    def _section_at(self, x):
+        """Index of the marker label under x, else of the section containing x, else -1."""
+        for rect, i in self._pills:
+            if rect.left() - 2 <= x <= rect.right() + 2:
+                return i
+        t = self._t(x)
+        idx = -1
+        for i, sec in enumerate(self.sections):
+            if sec['t'] <= t:
+                idx = i
+        return idx
+
     def mousePressEvent(self, e):
-        if self.dur:
-            x = e.position().x()
-            self.drag = [x, self._t(x), self._t(x), False]
+        if not self.dur or e.button() != Qt.LeftButton:
+            return
+        x, y = e.position().x(), e.position().y()
+        if y < self.STRIP and self.sections:
+            i = self._section_at(x)
+            on_pill = any(r.left() - 2 <= x <= r.right() + 2 for r, j in self._pills if j == i)
+            self._sdrag = [i, x, on_pill, False]
+            return
+        self.drag = [x, self._t(x), self._t(x), False]
+
+    def mouseDoubleClickEvent(self, e):
+        if e.position().y() < self.STRIP and self.sections:
+            i = self._section_at(e.position().x())
+            if i >= 0:
+                self.section_loop.emit(i)
+            self._sdrag = None
 
     def mouseMoveEvent(self, e):
+        x, y = e.position().x(), e.position().y()
+        if self._sdrag:
+            d = self._sdrag
+            if d[2] and abs(x - d[1]) > 4:
+                d[3] = True
+                self.setCursor(Qt.SizeHorCursor)
+            if d[3]:
+                self._drag_t = self._t(x)
+                self.update()
+            return
         if self.drag:
-            x = e.position().x()
             if abs(x - self.drag[0]) > 6:
                 self.drag[3] = True
             self.drag[2] = self._t(x)
             self.update()
+            return
+        if y < self.STRIP and self.sections:
+            i = self._section_at(x)
+            if i >= 0:
+                sec = self.sections[i]
+                how = {'lyrics': 'found from the lyrics', 'audio': 'found in the music',
+                       'edited': 'edited by you'}.get(self.sec_source, '')
+                self.setToolTip('%s at %s%s\nClick: play from here · Double-click: loop it · '
+                                'Drag: move · Right-click: rename, delete, add'
+                                % (sec['name'], fmt(sec['t']), (' (%s)' % how) if how else ''))
+        else:
+            self.setToolTip('Click to jump. Drag to choose a passage to loop.')
 
     def mouseReleaseEvent(self, e):
+        if self._sdrag:
+            d, self._sdrag = self._sdrag, None
+            self.setCursor(Qt.PointingHandCursor)
+            if d[3] and d[0] >= 0:
+                self.section_moved.emit(d[0], self._t(e.position().x()))
+            elif d[0] >= 0:
+                self.section_clicked.emit(d[0])
+            self.update()
+            return
         if not self.drag:
             return
         d, self.drag = self.drag, None
@@ -288,19 +362,66 @@ class Waveform(QWidget):
             self.seek.emit(d[1])
         self.update()
 
+    def contextMenuEvent(self, e):
+        if not self.dur:
+            return
+        x = e.pos().x()
+        i = self._section_at(x) if e.pos().y() < self.STRIP else -1
+        self.section_menu.emit(i, self._t(x), e.globalPos())
+
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, False)
         W, H = self.width(), self.height()
         p.fillRect(0, 0, W, H, QColor('#1f1c1a'))
-        base, top = H - 22, 6
+        S = self.STRIP
+        base, top = H - 22, S + 6
         mid, amp = (base + top) / 2, (base - top) / 2
         x = (lambda t: t / self.dur * W) if self.dur else (lambda t: 0)
+        # section strip
+        p.fillRect(0, 0, W, S, QColor('#181614'))
+        self._pills = []
+        secs = list(self.sections)
+        if self._sdrag and self._sdrag[3] and self._sdrag[0] >= 0:
+            secs = [dict(s_, t=getattr(self, '_drag_t', s_['t'])) if k == self._sdrag[0] else s_
+                    for k, s_ in enumerate(secs)]
+        if secs and self.dur:
+            f = QFont()
+            f.setPixelSize(11)
+            f.setBold(True)
+            p.setFont(f)
+            fm = QFontMetrics(f)
+            for k, sec in enumerate(secs):
+                x0 = int(x(sec['t']))
+                x1 = int(x(secs[k + 1]['t'])) if k + 1 < len(secs) else W
+                col = QColor(sections_mod.color_for(sec['name']))
+                band = QColor(col)
+                band.setAlpha(38)
+                p.fillRect(x0, 0, max(1, x1 - x0), S, band)
+                line = QColor(col)
+                line.setAlpha(110)
+                p.fillRect(x0, 0, 1, base + 3, line)
+                text = sec['name']
+                room = x1 - x0 - 6
+                if fm.horizontalAdvance(text) + 12 > room:
+                    short = ''.join(w_[0] for w_ in text.split() if w_)  # 'Verse 2' -> 'V2'
+                    text = short if fm.horizontalAdvance(short) + 12 <= room else ''
+                if text:
+                    w = fm.horizontalAdvance(text) + 12
+                    r = QRectF(x0 + 3, 3, w, S - 6)
+                    p.setRenderHint(QPainter.Antialiasing, True)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(col)
+                    p.drawRoundedRect(r, 7, 7)
+                    p.setPen(QColor('#141210'))
+                    p.drawText(r, Qt.AlignCenter, text)
+                    p.setRenderHint(QPainter.Antialiasing, False)
+                    self._pills.append((r, k))
         a, b, on = self.loop
         if self.drag and self.drag[3]:
             a, b, on = min(self.drag[1:3]), max(self.drag[1:3]), True
         if a is not None and b is not None:
-            p.fillRect(int(x(a)), 0, max(1, int(x(b) - x(a))), base + 3,
+            p.fillRect(int(x(a)), S, max(1, int(x(b) - x(a))), base + 3 - S,
                        QColor(76, 201, 240, 60) if on else QColor(255, 255, 255, 18))
         if self.peaks is not None and len(self.peaks):
             px = x(self.pos)
@@ -314,7 +435,7 @@ class Waveform(QWidget):
         f.setPointSize(9)
         p.setFont(f)
         if self.dur:
-            step = next(s for s in (5, 10, 15, 30, 60, 120, 300, 600) if W / (self.dur / s) > 60)
+            step = next(s_ for s_ in (5, 10, 15, 30, 60, 120, 300, 600) if W / (self.dur / s_) > 60)
             t = 0.0
             while t <= self.dur:
                 tx = int(x(t))
@@ -328,8 +449,8 @@ class Waveform(QWidget):
         if not (self.drag and self.drag[3]):
             for t, lab in ((self.loop[0], 'A'), (self.loop[1], 'B')):
                 if t is not None:
-                    p.drawLine(int(x(t)), 0, int(x(t)), base + 3)
-                    p.drawText(int(min(W - 12, x(t) + 4)), 16, lab)
+                    p.drawLine(int(x(t)), S, int(x(t)), base + 3)
+                    p.drawText(int(min(W - 12, x(t) + 4)), S + 14, lab)
         pen = QPen(QColor('#ff4d6d'))
         pen.setWidth(3)
         p.setPen(pen)
@@ -912,6 +1033,8 @@ class MainWindow(QMainWindow):
                         (Qt.Key_B, self.set_b), (Qt.Key_L, self.toggle_loop)):
             QShortcut(QKeySequence(key), self, activated=fn)
         QShortcut(QKeySequence.Find, self, activated=self.search.setFocus)
+        QShortcut(QKeySequence(Qt.Key_PageDown), self, activated=lambda: self.jump_section(1))
+        QShortcut(QKeySequence(Qt.Key_PageUp), self, activated=lambda: self.jump_section(-1))
         for key in (Qt.Key_Return, Qt.Key_Enter):
             QShortcut(QKeySequence(key), self, activated=self._enter_pressed)
 
@@ -946,6 +1069,10 @@ class MainWindow(QMainWindow):
         self.wave = Waveform()
         self.wave.seek.connect(self.seek)
         self.wave.loop_selected.connect(lambda a, b: self.set_loop(a, b, True, jump=True))
+        self.wave.section_clicked.connect(self._section_play)
+        self.wave.section_loop.connect(self._section_loop)
+        self.wave.section_moved.connect(self._section_move)
+        self.wave.section_menu.connect(self._section_menu)
         v.addWidget(self.wave)
 
         tr = QHBoxLayout()
@@ -1257,6 +1384,7 @@ class MainWindow(QMainWindow):
                 it.setToolTip('Jump to %s' % fmt(t))
             self.ly_list.addItem(it)
         self._lyrics_status()
+        self._refresh_sections()
 
     def _lyrics_status(self):
         rec, src = self.ly_rec, ''
@@ -1302,6 +1430,7 @@ class MainWindow(QMainWindow):
         if self.ly_rec is not None:
             self.ly_rec['offset'] = self.ly_offset
             self._cache_lyrics(self.ly_rec)
+        self._refresh_sections()
 
     def _paste_lyrics(self):
         if not self.song:
@@ -1587,6 +1716,116 @@ class MainWindow(QMainWindow):
             self.close()
             updater.restart()
 
+    # ---------- song sections ----------
+    SECTION_NAMES = ['Intro', 'Verse 1', 'Verse 2', 'Verse 3', 'Pre-chorus', 'Chorus', 'Bridge', 'Solo',
+                     'Instrumental', 'Outro']
+
+    def _sections(self):
+        return list(self.wave.sections)
+
+    def _refresh_sections(self):
+        s = self.song
+        if not s:
+            self.wave.set_sections([], '')
+            return
+        mine = self.ly_song == s['id']
+        items, src = sections_mod.for_song(
+            s, self.ly_lines if mine else None, self.ly_synced if mine else False,
+            self.ly_offset if mine else 0.0, self._analysis_of(s), self.player.duration)
+        self.wave.set_sections(items, src)
+
+    def _save_sections(self, items):
+        if not self.song:
+            return
+        items = sorted(({'t': round(max(0.0, float(i['t'])), 2), 'name': i['name']} for i in items),
+                       key=lambda d: d['t'])
+        self.lib.update(self.song['id'], sections=json.dumps({'edited': True, 'items': items}))
+        self.song = self.lib.get(self.song['id'])
+        self._refresh_sections()
+
+    def _section_bounds(self, i):
+        secs = self._sections()
+        a = secs[i]['t']
+        b = secs[i + 1]['t'] if i + 1 < len(secs) else self.player.duration
+        return a, b
+
+    def _section_play(self, i):
+        if 0 <= i < len(self._sections()):
+            self.seek(self._sections()[i]['t'])
+            if not self.player.playing:
+                self.toggle()
+
+    def _section_loop(self, i):
+        if 0 <= i < len(self._sections()):
+            a, b = self._section_bounds(i)
+            self.set_loop(a, b, True, jump=True)
+            if not self.player.playing:
+                self.toggle()
+            self.status('Looping %s' % self._sections()[i]['name'])
+
+    def _section_move(self, i, t):
+        secs = self._sections()
+        if 0 <= i < len(secs):
+            secs[i] = dict(secs[i], t=t)
+            self._save_sections(secs)
+
+    def _section_menu(self, i, t, pos):
+        secs = self._sections()
+        m = QMenu(self)
+        if 0 <= i < len(secs):
+            name = secs[i]['name']
+            m.addAction('Play from %s' % name, lambda: self._section_play(i))
+            m.addAction('Loop %s' % name, lambda: self._section_loop(i))
+            m.addSeparator()
+            m.addAction('Rename…', lambda: self._section_rename(i))
+            m.addAction('Delete marker', lambda: self._save_sections([x for k, x in enumerate(secs) if k != i]))
+            m.addSeparator()
+        m.addAction('Add marker at %s' % fmt(t), lambda: self._section_add(t))
+        if sections_mod.stored(self.song) is not None:
+            m.addAction('Reset to automatic sections', self._section_reset)
+        m.exec(pos)
+
+    def _ask_section_name(self, title, current=''):
+        names = list(self.SECTION_NAMES)
+        if current and current not in names:
+            names.insert(0, current)
+        name, ok = QInputDialog.getItem(self, title, 'Name', names, names.index(current) if current in names else 0,
+                                        True)
+        return name.strip() if ok and name.strip() else None
+
+    def _section_rename(self, i):
+        secs = self._sections()
+        name = self._ask_section_name('Rename section', secs[i]['name'])
+        if name:
+            secs[i] = dict(secs[i], name=name)
+            self._save_sections(secs)
+
+    def _section_add(self, t):
+        name = self._ask_section_name('Add a section marker')
+        if name:
+            self._save_sections(self._sections() + [{'t': t, 'name': name}])
+
+    def _section_reset(self):
+        if self.song:
+            self.lib.update(self.song['id'], sections='')
+            self.song = self.lib.get(self.song['id'])
+            self._refresh_sections()
+            self.status('Sections are automatic again')
+
+    def jump_section(self, d):
+        secs = self._sections()
+        if not secs or not self.song:
+            return
+        pos = self.player.position()
+        starts = [x['t'] for x in secs]
+        if d > 0:
+            nxt = [t for t in starts if t > pos + 0.5]
+            if nxt:
+                self.seek(nxt[0])
+        else:
+            prev = [t for t in starts if t < pos - 1.5]
+            self.seek(prev[-1] if prev else 0.0)
+
     # ---------- beat, tempo and key ----------
     def _analysis_of(self, song):
         try:
@@ -1630,6 +1869,7 @@ class MainWindow(QMainWindow):
             self.song = self.lib.get(sid)
             self._apply_analysis()
             self._update_title()
+            self._refresh_sections()
             self.status('“%s”: %s, %g BPM' % (self.song['title'] or 'Song', self.song['key'] or '?', self.song['bpm'] or 0))
         self._refresh_later.start()
 
@@ -1894,6 +2134,7 @@ class MainWindow(QMainWindow):
         if self.ly_song != s['id']:
             self._lyrics_for_song()
         self._apply_analysis()
+        self._refresh_sections()
         self.lib.mark_played(s['id'])
         self.refresh()
         resume, self._resume_after = self._resume_after, None

@@ -19,7 +19,7 @@ import threading
 import uuid
 
 SONG_FIELDS = ('title', 'artist', 'album', 'duration', 'favorite', 'bpm', 'key', 'tags', 'notes',
-               'lyrics', 'analysis', 'stems', 'added', 'last_played', 'play_count')
+               'lyrics', 'analysis', 'stems', 'added', 'last_played', 'play_count', 'sections')
 LIB_NAME = 'Tempo Library'
 
 
