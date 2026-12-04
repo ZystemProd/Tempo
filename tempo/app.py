@@ -242,12 +242,12 @@ class Waveform(QWidget):
     section_loop = Signal(int)
     section_moved = Signal(int, float)
     section_menu = Signal(int, float, object)
-    STRIP = 22
+    STRIP = 20
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(104)
-        self.setMaximumHeight(140)
+        self.setMinimumHeight(96)
+        self.setMaximumHeight(132)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -1024,7 +1024,7 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self._build_player())
         self.vsplit.addWidget(scroll)
         scr_h = QApplication.primaryScreen().availableGeometry().height()
-        self.vsplit.setSizes([230, 480] if scr_h >= 880 else [175, 480])
+        self.vsplit.setSizes([230, 490] if scr_h >= 880 else [150, 500])
         self.setAcceptDrops(True)
 
         for key, fn in ((Qt.Key_Space, self.toggle), (Qt.Key_Left, lambda: self.seek_rel(-5)),
