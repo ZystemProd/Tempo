@@ -64,8 +64,9 @@ Player (double-click a song)
     press play or also before every loop repeat.
   - Sections: coloured markers above the waveform (Intro, Verse, Chorus,
     Bridge, ...). With timed lyrics they are worked out from the lyrics
-    (words that come back = chorus); otherwise from the music itself, shown
-    as A, B, C (parts that sound alike share a letter).
+    (words that come back = chorus), automatically. For other songs click
+    "Find sections" in the strip: Tempo listens to the music and marks the
+    parts as A, B, C (parts that sound alike share a letter).
     Click a section to play from it, double-click to loop it, drag a marker
     to move it, right-click to rename, delete or add markers, or to go back
     to the automatic sections. Your changes are saved and synced.

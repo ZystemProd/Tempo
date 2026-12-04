@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -242,6 +243,7 @@ class Waveform(QWidget):
     section_loop = Signal(int)
     section_moved = Signal(int, float)
     section_menu = Signal(int, float, object)
+    find_sections = Signal()
     STRIP = 20
 
     def __init__(self):
@@ -260,6 +262,8 @@ class Waveform(QWidget):
         self.sec_source = ''
         self._pills = []
         self._sdrag = None
+        self._find_rect = None
+        self.finding = False
         self.setToolTip('Click to jump. Drag to choose a passage to loop.')
 
     def set_data(self, peaks, dur):
@@ -277,6 +281,10 @@ class Waveform(QWidget):
     def set_sections(self, items, source=''):
         self.sections = sorted(items or [], key=lambda d: d['t'])
         self.sec_source = source
+        self.update()
+
+    def set_finding(self, on):
+        self.finding = bool(on)
         self.update()
 
     def _t(self, x):
@@ -298,6 +306,10 @@ class Waveform(QWidget):
         if not self.dur or e.button() != Qt.LeftButton:
             return
         x, y = e.position().x(), e.position().y()
+        if y < self.STRIP and not self.sections:
+            if self._find_rect and self._find_rect.contains(e.position()) and not self.finding:
+                self.find_sections.emit()
+            return
         if y < self.STRIP and self.sections:
             i = self._section_at(x)
             on_pill = any(r.left() - 2 <= x <= r.right() + 2 for r, j in self._pills if j == i)
@@ -338,6 +350,9 @@ class Waveform(QWidget):
                 self.setToolTip('%s at %s%s\nClick: play from here · Double-click: loop it · '
                                 'Drag: move · Right-click: rename, delete, add'
                                 % (sec['name'], fmt(sec['t']), (' (%s)' % how) if how else ''))
+        elif y < self.STRIP and not self.sections:
+            self.setToolTip('Find the song\'s sections (verse, chorus, ...) by listening to the music.'
+                            '\nSongs with timed lyrics get them automatically.')
         else:
             self.setToolTip('Click to jump. Drag to choose a passage to loop.')
 
@@ -385,6 +400,23 @@ class Waveform(QWidget):
         if self._sdrag and self._sdrag[3] and self._sdrag[0] >= 0:
             secs = [dict(s_, t=getattr(self, '_drag_t', s_['t'])) if k == self._sdrag[0] else s_
                     for k, s_ in enumerate(secs)]
+        self._find_rect = None
+        if not secs and self.dur:
+            f = QFont()
+            f.setPixelSize(11)
+            f.setBold(True)
+            p.setFont(f)
+            fm = QFontMetrics(f)
+            text = 'Finding sections…' if self.finding else 'Find sections'
+            r = QRectF(4, 3, fm.horizontalAdvance(text) + 18, S - 6)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setPen(QPen(QColor('#5a534c'), 1))
+            p.setBrush(QColor('#2a2624'))
+            p.drawRoundedRect(r, 7, 7)
+            p.setPen(QColor(SOFT if self.finding else INK))
+            p.drawText(r, Qt.AlignCenter, text)
+            p.setRenderHint(QPainter.Antialiasing, False)
+            self._find_rect = r
         if secs and self.dur:
             f = QFont()
             f.setPixelSize(11)
@@ -771,8 +803,9 @@ class InfoDialog(QDialog):
 
 # ---------------------------------------------------------------- background analysis
 class Analyzer:
-    """Finds BPM, beats and key one song at a time in a background thread.
-    The song you open goes to the front of the queue."""
+    """Finds BPM, beats and key one song at a time, each in its own low-priority process so the
+    window and the audio stay smooth. The song you open goes to the front of the queue;
+    sections from the audio are only found when asked for."""
 
     def __init__(self, bus):
         self.bus = bus
@@ -782,29 +815,50 @@ class Analyzer:
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def add(self, sid, path, urgent=False):
+    def add(self, sid, path, urgent=False, sections=False):
         with self.cv:
-            if sid in self.pending and not urgent:
+            key = (sid, sections)
+            if key in self.pending and not urgent:
                 return
             self.seq += 1
-            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path))
-            self.pending.add(sid)
+            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections))
+            self.pending.add(key)
             self.cv.notify()
+
+    @staticmethod
+    def _command(args):
+        if updater.FROZEN:
+            return [sys.executable] + args
+        return [sys.executable, os.path.join(updater.APP_DIR, 'run_tempo.py')] + args
 
     def _run(self):
         while True:
             with self.cv:
                 while not self.q:
                     self.cv.wait()
-                _, _, sid, path = heapq.heappop(self.q)
-                if sid not in self.pending:
+                _, _, sid, path, sections = heapq.heappop(self.q)
+                if (sid, sections) not in self.pending:
                     continue
-                self.pending.discard(sid)
+                self.pending.discard((sid, sections))
+            out = os.path.join(tempfile.gettempdir(), 'tempo-analysis-%d-%d.json' % (os.getpid(), sid))
             try:
-                self.bus.analyzed.emit(sid, analysis.analyze(path), '')
+                args = ['--analyze', path, out] + (['sections'] if sections else [])
+                flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
+                subprocess.run(self._command(args), timeout=600, creationflags=flags,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with open(out, encoding='utf-8') as f:
+                    res = json.load(f)
+                if res.get('error'):
+                    raise RuntimeError(res['error'])
+                self.bus.analyzed.emit(sid, res, '')
             except Exception as e:
                 self.bus.analyzed.emit(sid, None, str(e) or type(e).__name__)
-            time.sleep(0.05)
+            finally:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+            time.sleep(0.3)
 
 
 # ---------------------------------------------------------------- main window
@@ -1073,6 +1127,7 @@ class MainWindow(QMainWindow):
         self.wave.section_loop.connect(self._section_loop)
         self.wave.section_moved.connect(self._section_move)
         self.wave.section_menu.connect(self._section_menu)
+        self.wave.find_sections.connect(self.find_sections)
         v.addWidget(self.wave)
 
         tr = QHBoxLayout()
@@ -1728,6 +1783,9 @@ class MainWindow(QMainWindow):
         if not s:
             self.wave.set_sections([], '')
             return
+        if self.wave.finding and getattr(self, '_finding_sid', None) != s['id']:
+            self.wave.set_finding(False)
+        self._finding_sid = s['id']
         mine = self.ly_song == s['id']
         items, src = sections_mod.for_song(
             s, self.ly_lines if mine else None, self.ly_synced if mine else False,
@@ -1781,9 +1839,18 @@ class MainWindow(QMainWindow):
             m.addAction('Delete marker', lambda: self._save_sections([x for k, x in enumerate(secs) if k != i]))
             m.addSeparator()
         m.addAction('Add marker at %s' % fmt(t), lambda: self._section_add(t))
+        if self.wave.sec_source in ('', 'audio'):
+            m.addAction('Find sections in the music' if not secs else 'Find sections again', self.find_sections)
         if sections_mod.stored(self.song) is not None:
             m.addAction('Reset to automatic sections', self._section_reset)
         m.exec(pos)
+
+    def find_sections(self):
+        if not self.song:
+            return
+        self.wave.set_finding(True)
+        self.analyzer.add(self.song['id'], self.song['path'], urgent=True, sections=True)
+        self.status('Finding the sections of “%s”…' % (self.song['title'] or 'this song'))
 
     def _ask_section_name(self, title, current=''):
         names = list(self.SECTION_NAMES)
@@ -1832,7 +1899,7 @@ class MainWindow(QMainWindow):
             a = json.loads(song.get('analysis') or '{}')
         except ValueError:
             a = {}
-        return a if a.get('version') == analysis.VERSION else None
+        return a if (a.get('version') or 0) >= analysis.VERSION else None
 
     def _queue_analysis(self):
         for r in self.lib.songs('all'):
@@ -1859,6 +1926,12 @@ class MainWindow(QMainWindow):
         s = self.lib.get(sid)
         if not s:
             return
+        try:
+            old = json.loads(s.get('analysis') or '{}')
+        except ValueError:
+            old = {}
+        if 'segments' not in res and old.get('segments'):
+            res = dict(res, segments=old['segments'])
         fields = {'analysis': json.dumps(res)}
         if not s['bpm'] and res.get('bpm'):
             fields['bpm'] = res['bpm']
@@ -1870,7 +1943,13 @@ class MainWindow(QMainWindow):
             self._apply_analysis()
             self._update_title()
             self._refresh_sections()
-            self.status('“%s”: %s, %g BPM' % (self.song['title'] or 'Song', self.song['key'] or '?', self.song['bpm'] or 0))
+            if 'segments' in res and self.wave.finding:
+                self.wave.set_finding(False)
+                self.status('Found %d sections' % len(res['segments']) if res['segments'] else
+                            'No clear sections found in this song')
+            else:
+                self.status('“%s”: %s, %g BPM' % (self.song['title'] or 'Song', self.song['key'] or '?',
+                                                    self.song['bpm'] or 0))
         self._refresh_later.start()
 
     def _toggle_click(self, on):

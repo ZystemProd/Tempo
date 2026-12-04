@@ -101,6 +101,19 @@ jobs:
           check "code update for these built-in parts" "9.9.9"
           echo '{"version": "9.9.9", "runtime": "something-else"}' > test-data/code/active.json
           check "code update for other built-in parts is ignored" "$BUILT"
+      - name: Test background analysis in the built app
+        run: |
+          EXE=dist/Tempo/Tempo.exe; [ "$RUNNER_OS" = "macOS" ] && EXE=dist/Tempo.app/Contents/MacOS/Tempo
+          python -c "
+          import numpy as np; from tempo.audio import write_wav
+          sr=44100; t=np.arange(sr*30)/sr; x=0.3*np.sin(2*np.pi*220*t)*((t*2)%1<0.15)
+          write_wav('beat-test.wav', np.stack([x,x],1).astype('float32'), sr)"
+          python -c "
+          import subprocess, sys, json
+          subprocess.run([sys.argv[1], '--analyze', 'beat-test.wav', 'beat-test.json', 'sections'], timeout=300)
+          r = json.load(open('beat-test.json')); print('bpm', r.get('bpm'), 'error', r.get('error'), 'segments', 'segments' in r)
+          assert abs(r['bpm'] - 120) < 2 and 'segments' in r
+          " "$EXE"
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

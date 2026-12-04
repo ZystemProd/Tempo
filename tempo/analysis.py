@@ -10,7 +10,7 @@ import numpy as np
 
 from .audio import decode
 
-VERSION = 3  # 2: bass check against clicking on the off-beat; 3: song sections
+VERSION = 2  # 2: bass check against clicking on the off-beat (sections are added on request)
 SR = 22050
 N_FFT = 2048
 HOP = 512
@@ -314,8 +314,9 @@ def _segments(S, C, beats, down):
     return out
 
 
-def analyze_audio(mono, sr=SR):
-    """mono: float32 array at SR. Returns dict(version, bpm, key, key_conf, beats, downbeat)."""
+def analyze_audio(mono, sr=SR, sections=False):
+    """mono: float32 array at SR. Returns dict(version, bpm, key, key_conf, beats, downbeat),
+    plus 'segments' (song sections from the audio) when sections=True."""
     if sr != SR:
         raise ValueError('expected %d Hz' % SR)
     S = _spectrogram(np.asarray(mono, dtype=np.float32))
@@ -331,17 +332,19 @@ def analyze_audio(mono, sr=SR):
     key, key_r, key_conf = _key(_key_chroma(np.asarray(mono, dtype=np.float32)))
     down = _downbeat(beats, S, C)
     times = (beats * HOP + N_FFT / 2) / SR
-    try:
-        segs = _segments(S, C, beats, down)
-    except Exception:
-        segs = []
-    return {'version': VERSION, 'bpm': round(bpm, 1), 'key': key, 'key_conf': round(key_conf, 3),
-            'beats': [round(float(t), 3) for t in times], 'downbeat': down, 'segments': segs}
+    res = {'version': VERSION, 'bpm': round(bpm, 1), 'key': key, 'key_conf': round(key_conf, 3),
+           'beats': [round(float(t), 3) for t in times], 'downbeat': down}
+    if sections:
+        try:
+            res['segments'] = _segments(S, C, beats, down)
+        except Exception:
+            res['segments'] = []
+    return res
 
 
-def analyze(path):
+def analyze(path, sections=False):
     st = decode(path, SR)
-    return analyze_audio(st.mean(axis=1))
+    return analyze_audio(st.mean(axis=1), sections=sections)
 
 
 def beats_for(analysis, user_bpm=None):

@@ -1,6 +1,7 @@
 """Start Tempo. Errors are written to tempo-log.txt.
 
 `--stems-worker ...` runs instrument separation instead of the window (used by Tempo itself).
+`--analyze SONG OUT.json [sections]` finds beats, tempo and key (and sections) in a background process.
 `--print-version FILE` writes the version that would run, then exits (used by the build checks).
 
 In the stand-alone app, a small code update downloaded by the updater (data folder/code/<version>)
@@ -70,6 +71,23 @@ if len(sys.argv) > 2 and sys.argv[1] == '--print-version':
     import tempo
     with open(sys.argv[2], 'w') as f:
         f.write('%s %s' % (tempo.__version__, tempo.__file__))
+    sys.exit(0)
+
+if len(sys.argv) > 3 and sys.argv[1] == '--analyze':
+    # Beat/key (and optionally section) analysis in its own low-priority process, so the
+    # window and the audio stay smooth while it works.
+    try:
+        os.nice(10)
+    except (AttributeError, OSError):
+        pass
+    try:
+        from tempo import analysis
+        result = analysis.analyze(sys.argv[2], sections='sections' in sys.argv[4:])
+    except Exception as e:
+        result = {'error': '%s: %s' % (type(e).__name__, e)}
+    with open(sys.argv[3] + '.tmp', 'w') as f:
+        json.dump(result, f)
+    os.replace(sys.argv[3] + '.tmp', sys.argv[3])
     sys.exit(0)
 
 if len(sys.argv) > 1 and sys.argv[1] == '--stems-worker':
