@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QStyledItemDelegate, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from . import __version__, addons, analysis, audio, lyrics, updater
@@ -2752,17 +2752,12 @@ class MainWindow(QMainWindow):
         form.addRow('Speed:', QLabel('%d%%' % round(sp * 100)))
         form.addRow('Pitch:', QLabel('%+g semitones' % round(semis, 2) if semis else 'Original'))
         form.addRow('Instruments:', QLabel(mix_long or 'Original song'))
-        whole = QRadioButton('Whole song')
-        part = QRadioButton()
-        whole.setChecked(True)
-        box = QVBoxLayout()
-        box.setSpacing(4)
-        box.addWidget(whole)
+        length = QComboBox()
+        length.addItem('Whole song')
         if self.loop_a is not None and self.loop_b is not None:
-            part.setText('Only the loop (%s–%s)' % (fmt(self.loop_a), fmt(self.loop_b)))
-            part.setChecked(self.loop_on)
-            box.addWidget(part)
-        form.addRow('Length:', box)
+            length.addItem('Only the loop (%s–%s)' % (fmt(self.loop_a), fmt(self.loop_b)))
+            length.setCurrentIndex(1 if self.loop_on else 0)
+        form.addRow('Length:', length)
         bb = QDialogButtonBox(QDialogButtonBox.Cancel)
         bb.addButton('Export…', QDialogButtonBox.AcceptRole)
         bb.accepted.connect(dlg.accept)
@@ -2770,7 +2765,7 @@ class MainWindow(QMainWindow):
         form.addRow(bb)
         if dlg.exec() != QDialog.Accepted:
             return
-        use_loop = part.isChecked()
+        use_loop = length.currentIndex() == 1
         name = '%s - %d%%%s%s%s' % (self.song['title'] or 'Song', round(sp * 100),
                                     (' %+gst' % round(semis, 2)) if semis else '',
                                     (' - ' + mix_short) if mix_short else '', ' loop' if use_loop else '')
