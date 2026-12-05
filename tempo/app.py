@@ -2732,12 +2732,12 @@ class MainWindow(QMainWindow):
             names = ' + '.join(n.capitalize() for n in solos)
             return names + ' only (solo)', names + ' only'
         muted = [n.capitalize() for n, (m, so, sl) in rows.items() if m.isChecked() or sl.value() == 0]
-        quieter = ['%s %d%%' % (n.capitalize(), sl.value()) for n, (m, so, sl) in rows.items()
-                   if not m.isChecked() and 0 < sl.value() < 100]
-        parts = (['without ' + ', '.join(muted)] if muted else []) + (['quieter: ' + ', '.join(quieter)] if quieter else [])
+        changed = ['%s %d%%' % (n.capitalize(), sl.value()) for n, (m, so, sl) in rows.items()
+                   if not m.isChecked() and sl.value() not in (0, 100)]
+        parts = (['Without ' + ', '.join(muted)] if muted else []) + (['Volume: ' + ', '.join(changed)] if changed else [])
         if not parts:
             return 'All instruments', ''
-        return '; '.join(parts).capitalize(), ('no ' + ' '.join(muted)) if muted else 'custom mix'
+        return '; '.join(parts), ('no ' + ' '.join(muted)) if muted else 'custom mix'
 
     def export(self):
         if not self.song:

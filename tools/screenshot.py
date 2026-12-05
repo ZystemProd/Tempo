@@ -118,8 +118,9 @@ w.player.src.stems = {n: _z for n in ('vocals', 'drums', 'bass', 'other')}
 w.player.src.use_stems = True
 if not getattr(w, 'stem_rows', None):
     from PySide6.QtWidgets import QPushButton as _B, QSlider as _S
-    w.stem_rows = {n: (_B(checkable=True), _B(checkable=True), _S(value=100)) for n in w.player.src.stems}
+    w.stem_rows = {n: (_B(checkable=True), _B(checkable=True), _S(maximum=150, value=100)) for n in w.player.src.stems}
 w.stem_rows['vocals'][0].setChecked(True)
+w.stem_rows['bass'][2].setValue(130)
 print('mix:', w._mix_summary())
 
 
