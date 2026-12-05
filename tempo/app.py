@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QStyledItemDelegate, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
+                               QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from . import __version__, addons, analysis, audio, lyrics, updater
@@ -1169,8 +1169,8 @@ class MainWindow(QMainWindow):
         self.vol.setFixedWidth(110)
         self.vol.valueChanged.connect(lambda x: setattr(self.player, 'volume', x / 100))
         tr.addWidget(self.vol)
-        self.export_btn = QPushButton('Save track…', clicked=self.export)
-        self.export_btn.setToolTip('Save the song at this speed and pitch as an audio file')
+        self.export_btn = QPushButton('Export…', clicked=self.export)
+        self.export_btn.setToolTip('Export the song as an audio file with your speed, pitch and instrument mix')
         tr.addSpacing(10)
         tr.addWidget(self.export_btn)
         v.addLayout(tr)
@@ -2721,22 +2721,62 @@ class MainWindow(QMainWindow):
         self.status(text)
 
     # ---------- export ----------
+    def _mix_summary(self):
+        """(long text, short file-name part) describing the instrument mix, or ('', '') for the plain song."""
+        src = self.player.src
+        if not (src.use_stems and src.stems and getattr(self, 'stem_rows', None)):
+            return '', ''
+        rows = {n: r for n, r in self.stem_rows.items() if n in src.stems}
+        solos = [n for n, (m, so, sl) in rows.items() if so.isChecked()]
+        if solos:
+            names = ' + '.join(n.capitalize() for n in solos)
+            return names + ' only (solo)', names + ' only'
+        muted = [n.capitalize() for n, (m, so, sl) in rows.items() if m.isChecked() or sl.value() == 0]
+        quieter = ['%s %d%%' % (n.capitalize(), sl.value()) for n, (m, so, sl) in rows.items()
+                   if not m.isChecked() and 0 < sl.value() < 100]
+        parts = (['without ' + ', '.join(muted)] if muted else []) + (['quieter: ' + ', '.join(quieter)] if quieter else [])
+        if not parts:
+            return 'All instruments', ''
+        return '; '.join(parts).capitalize(), ('no ' + ' '.join(muted)) if muted else 'custom mix'
+
     def export(self):
         if not self.song:
             return
         sp, semis = self.player.speed, self.player.semis
-        use_loop = False
+        mix_long, mix_short = self._mix_summary()
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Export song')
+        form = QFormLayout(dlg)
+        form.setContentsMargins(18, 16, 18, 12)
+        form.setVerticalSpacing(8)
+        form.addRow('Speed:', QLabel('%d%%' % round(sp * 100)))
+        form.addRow('Pitch:', QLabel('%+g semitones' % round(semis, 2) if semis else 'Original'))
+        form.addRow('Instruments:', QLabel(mix_long or 'Original song'))
+        whole = QRadioButton('Whole song')
+        part = QRadioButton()
+        whole.setChecked(True)
+        box = QVBoxLayout()
+        box.setSpacing(4)
+        box.addWidget(whole)
         if self.loop_a is not None and self.loop_b is not None:
-            r = QMessageBox.question(self, 'Save practice track', 'Save only the loop (%s–%s)?\nChoose No to save the whole song.'
-                                     % (fmt(self.loop_a), fmt(self.loop_b)), QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
-            if r == QMessageBox.Cancel:
-                return
-            use_loop = r == QMessageBox.Yes
-        name = '%s - %d%%%s%s' % (self.song['title'] or 'Song', round(sp * 100),
-                                  (' %+gst' % round(semis, 2)) if semis else '', ' loop' if use_loop else '')
+            part.setText('Only the loop (%s–%s)' % (fmt(self.loop_a), fmt(self.loop_b)))
+            part.setChecked(self.loop_on)
+            box.addWidget(part)
+        form.addRow('Length:', box)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        bb.addButton('Export…', QDialogButtonBox.AcceptRole)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        use_loop = part.isChecked()
+        name = '%s - %d%%%s%s%s' % (self.song['title'] or 'Song', round(sp * 100),
+                                    (' %+gst' % round(semis, 2)) if semis else '',
+                                    (' - ' + mix_short) if mix_short else '', ' loop' if use_loop else '')
         name = ''.join('_' if c in '\\/:*?"<>|' else c for c in name)
         start = os.path.join(self.settings.value('exportdir', os.path.expanduser('~')), name + '.mp3')
-        path, _ = QFileDialog.getSaveFileName(self, 'Save practice track', start,
+        path, _ = QFileDialog.getSaveFileName(self, 'Export song', start,
                                               'MP3 (*.mp3);;WAV, full quality (*.wav);;M4A (*.m4a);;FLAC (*.flac)')
         if not path:
             return
@@ -2744,7 +2784,7 @@ class MainWindow(QMainWindow):
             path += '.mp3'
         self.settings.setValue('exportdir', os.path.dirname(path))
         a, b = (self.loop_a, self.loop_b) if use_loop else (0.0, self.player.duration)
-        dlg = QProgressDialog('Rendering at %d%%…' % round(sp * 100), 'Cancel', 0, 100, self)
+        dlg = QProgressDialog('Exporting at %d%%…' % round(sp * 100), 'Cancel', 0, 100, self)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
         cancel = {'v': False}
@@ -2760,7 +2800,7 @@ class MainWindow(QMainWindow):
             if err:
                 QMessageBox.warning(self, 'Could not save', err)
             elif p:
-                self.status('Saved ' + p)
+                self.status('Exported ' + p)
                 reveal(p)
 
         bus.exported.connect(finished)

@@ -111,4 +111,28 @@ painter.drawPolygon(QPolygon(arrow))
 painter.end()
 shot.copy(0, 60, 640, 420).save(os.path.join(out_dir, 'tempo-drag.png'))
 print('saved drag')
+# the export window, with speed/pitch changed and vocals muted
+w.player.speed, w.player.semis = 0.85, -2
+_z = np.zeros((10, 2), np.float32)
+w.player.src.stems = {n: _z for n in ('vocals', 'drums', 'bass', 'other')}
+w.player.src.use_stems = True
+if not getattr(w, 'stem_rows', None):
+    from PySide6.QtWidgets import QPushButton as _B, QSlider as _S
+    w.stem_rows = {n: (_B(checkable=True), _B(checkable=True), _S(value=100)) for n in w.player.src.stems}
+w.stem_rows['vocals'][0].setChecked(True)
+print('mix:', w._mix_summary())
+
+
+def _grab_exec(dlg):
+    dlg.adjustSize()
+    dlg.show()
+    for _ in range(3):
+        qa.processEvents()
+    dlg.grab().save(os.path.join(out_dir, 'tempo-export.png'))
+    print('saved export dialog')
+    return 0
+
+
+tapp.QDialog.exec = _grab_exec
+w.export()
 w.player.close()

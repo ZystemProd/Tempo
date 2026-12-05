@@ -73,8 +73,9 @@ Player (double-click a song)
     Page Up / Page Down jump to the previous / next section.
   - Loop: Set A / Set B, or drag across the waveform.
   - Each song opens at 100% speed, original pitch and no loop.
-  - "Save track..." writes MP3/WAV/M4A/FLAC at the current speed and
-    pitch, for the whole song or just the loop. Handy for students.
+  - "Export..." saves the song as MP3/WAV/M4A/FLAC with your current
+    speed, pitch and instrument mix (muted / solo / volume of separated
+    parts), for the whole song or just the loop. Handy for students.
 
 Lyrics (sidebar on the right, toggle with the "Lyrics" button)
   - Opening a song looks up its lyrics automatically by title and artist,
