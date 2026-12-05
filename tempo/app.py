@@ -2830,18 +2830,22 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
-def main():
-    QApplication.setApplicationName(APP)
-    QApplication.setOrganizationName(APP)
-    app = QApplication(sys.argv)
-    app.setStyle(QStyleFactory.create('Fusion'))
+def dark_palette():
     pal = QPalette()
     for role, col in ((QPalette.Window, BG), (QPalette.Base, '#121110'), (QPalette.AlternateBase, '#181615'),
                       (QPalette.Text, INK), (QPalette.WindowText, INK), (QPalette.Button, '#2a2624'),
                       (QPalette.ButtonText, INK), (QPalette.Highlight, ACC), (QPalette.HighlightedText, '#ffffff'),
                       (QPalette.ToolTipBase, PANEL), (QPalette.ToolTipText, INK), (QPalette.PlaceholderText, '#7d756a')):
         pal.setColor(role, QColor(col))
-    app.setPalette(pal)
+    return pal
+
+
+def main():
+    QApplication.setApplicationName(APP)
+    QApplication.setOrganizationName(APP)
+    app = QApplication(sys.argv)
+    app.setStyle(QStyleFactory.create('Fusion'))
+    app.setPalette(dark_palette())
     app.setStyleSheet(QSS)
     try:
         w = MainWindow()

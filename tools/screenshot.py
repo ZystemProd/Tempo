@@ -45,6 +45,7 @@ os.makedirs(out_dir, exist_ok=True)
 QApplication.setApplicationName('Tempo')
 qa = QApplication([])
 qa.setStyle('Fusion')
+qa.setPalette(tapp.dark_palette())
 qa.setStyleSheet(tapp.QSS)
 
 sr = 44100
