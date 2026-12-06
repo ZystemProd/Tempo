@@ -103,6 +103,11 @@ piano and guitar (piano separation is the least clean of the six).
 It takes a few minutes per song on a normal computer; the very first time it
 also downloads the separation model (about 80-160 MB). The result is saved, so
 each song is only split once.
+The instruments are saved as Opus files, about 15-25 MB per song instead of
+150 MB or more as WAV. Songs split with Tempo 1.8 or older still use WAV:
+the Instruments panel offers "Make all separated instruments smaller" to
+convert them. A song starts playing straight away; its separated instruments
+are switched in a moment later, once they are read.
 Windows with an NVIDIA graphics card: splitting gets much faster with the CUDA
 version of PyTorch. Get the pip command from pytorch.org and run it with
 .venv\Scripts\python.exe -m pip ...

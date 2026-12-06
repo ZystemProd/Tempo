@@ -92,6 +92,13 @@ QProgressBar::chunk {{ background: {ACC}; }}
 """
 
 
+def fmt_bytes(n):
+    mb = n / (1024 * 1024)
+    if mb >= 1024:
+        return '%.1f GB' % (mb / 1024)
+    return '%d MB' % max(1, round(mb))
+
+
 def fmt(t, tenths=False):
     t = max(0.0, float(t or 0))
     m, s = divmod(t, 60)
@@ -230,6 +237,10 @@ class Bus(QObject):
     join_progress = Signal(int, int, str)
     addon_progress = Signal(float, str)
     addon_done = Signal(str)
+    stems_loaded = Signal(int, object)
+    stems_saved = Signal(int, object)
+    shrink_progress = Signal(str)
+    shrink_done = Signal(int, int, str)
 
 
 # ---------------------------------------------------------------- waveform
@@ -890,6 +901,12 @@ class MainWindow(QMainWindow):
         self.bus.update_done.connect(self._on_update_done)
         self.bus.addon_progress.connect(self._on_addon_progress)
         self.bus.addon_done.connect(self._on_addon_done)
+        self.bus.stems_loaded.connect(self._on_stems_loaded)
+        self.bus.stems_saved.connect(self._on_stems_saved)
+        self.bus.shrink_progress.connect(self.status)
+        self.bus.shrink_done.connect(self._on_shrink_done)
+        self._shrinking = False
+        self._shrink_info = None
         self.update_rel = None
         self._split = None
         self.ly_lines, self.ly_times, self.ly_synced, self.ly_cur = [], [], False, -1
@@ -914,6 +931,7 @@ class MainWindow(QMainWindow):
         self.loop_count = 0
         self.last_pos = 0.0
         self.stem_proc = None
+        self.stems_loading = False
         self.view = 'all'
         self.whole = 0
         self._resume_after = None
@@ -2174,16 +2192,30 @@ class MainWindow(QMainWindow):
         stem_names = json.loads(s['stems']) if s['stems'] else []
 
         def work():
+            # The song itself first, so it can play straight away; the separated instruments are read
+            # afterwards (all at once, one ffmpeg each) and switched in when they are ready.
             try:
                 a = audio.decode(s['path'], sr)
-                stems = {}
-                for n in stem_names:
-                    f = os.path.join(stem_dir, n + '.wav')
-                    if os.path.exists(f):
-                        stems[n] = audio.decode(f, sr)
-                self.bus.loaded.emit(tok, a, stems, audio.peaks(a))
+                self.bus.loaded.emit(tok, a, {}, audio.peaks(a))
             except Exception as e:
                 self.bus.load_failed.emit(tok, str(e))
+                return
+            files = [(n, audio.find_stem(stem_dir, n)) for n in stem_names]
+            files = [(n, f) for n, f in files if f]
+            stems = {}
+
+            def one(n, f):
+                try:
+                    stems[n] = audio.decode(f, sr)
+                except Exception:
+                    pass
+
+            threads = [threading.Thread(target=one, args=nf, daemon=True) for nf in files]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.bus.stems_loaded.emit(tok, {n: stems[n] for n, _ in files if n in stems})
 
         self._pending = (s, autoplay)
         threading.Thread(target=work, daemon=True).start()
@@ -2199,6 +2231,7 @@ class MainWindow(QMainWindow):
         self.song = s
         self.main_audio = a
         self.stems = stems
+        self.stems_loading = bool(stem_names(s)) and not stems
         self.player.load(a, stems)
         if s['duration'] is None or abs((s['duration'] or 0) - len(a) / self.player.sr) > 1:
             self.lib.update(s['id'], duration=len(a) / self.player.sr)
@@ -2225,6 +2258,15 @@ class MainWindow(QMainWindow):
                 self.player.seek(self.loop_a)
             self.player.play()
         self._update_player_ui()
+
+    def _on_stems_loaded(self, tok, stems):
+        if tok != self.load_token or not self.song:
+            return
+        self.stems_loading = False
+        self.stems = stems
+        self.player.set_stems(stems)
+        self._build_stems_ui()
+        self._update_title()
 
     def _update_title(self):
         s = self.song
@@ -2397,6 +2439,10 @@ class MainWindow(QMainWindow):
             L.addWidget(QLabel('Open a song to split it into instruments.', objectName='soft'))
             L.addStretch(1)
             return
+        if not self.stems and self.stems_loading:
+            L.addWidget(QLabel('Loading the separated instruments…', objectName='soft'))
+            L.addStretch(1)
+            return
         if not self.stems and not addons.installed(data_dir()):
             info = QLabel('Split songs into separate instruments (vocals, drums, bass, piano…), then mute, solo or '
                           'turn down any of them.\n\nThis is an optional add-on (%s download). '
@@ -2496,6 +2542,7 @@ class MainWindow(QMainWindow):
         btns.addWidget(QPushButton('Delete separated parts', clicked=self._delete_stems))
         btns.addStretch(1)
         L.addLayout(btns)
+        self._add_shrink_ui(L)
         L.addStretch(1)
 
     def _open_stems_folder(self, sid=None):
@@ -2531,6 +2578,7 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         self.lib.update(self.song['id'], stems='')
+        self._shrink_info = None
         self.song = self.lib.get(self.song['id'])
         self.stems = {}
         self.player.set_stems({})
@@ -2626,8 +2674,27 @@ class MainWindow(QMainWindow):
             poll.stop()
             read()
             self.stem_proc = None
-            self._split = None
             res = sp['result']
+            if isinstance(res, list) and not sp['cancelled']:
+                # Keep the progress showing while the WAVs from the splitter become small Opus files.
+                sp['stage'], sp['text'], sp['pct'], sp['download'] = self.SPLIT_STAGES, 'Making the files smaller', 99, None
+                self._render_split()
+
+                def shrink():
+                    for f in audio.wav_stems(out):
+                        try:
+                            audio.compress_stem(f)
+                        except Exception:
+                            pass  # the WAV stays and still plays
+                    self.bus.stems_saved.emit(sid, sp)
+
+                threading.Thread(target=shrink, daemon=True).start()
+                try:
+                    os.remove(prog)
+                except OSError:
+                    pass
+                return
+            self._split = None
             if isinstance(res, list):
                 self.lib.update(sid, stems=json.dumps(res))
                 mins = (time.time() - sp['t0']) / 60
@@ -2653,6 +2720,90 @@ class MainWindow(QMainWindow):
         self.stem_proc = proc
         proc.start()
         self._build_stems_ui()
+
+    def _on_stems_saved(self, sid, sp):
+        self._split = None
+        res = sp['result']
+        self.lib.update(sid, stems=json.dumps(res))
+        mins = (time.time() - sp['t0']) / 60
+        self.status('“%s” split into %d instruments in %d min' % (sp['title'], len(res), round(mins) or 1))
+        if self.song and self.song['id'] == sid:
+            self._resume_after = (self.player.position(), self.player.playing)
+            self._keep_settings = True
+            self.open_song(sid, autoplay=False)
+        self.refresh()
+
+    # ---------- making older WAV instruments smaller ----------
+    def _wav_stem_dirs(self):
+        """[(folder, WAV files, bytes)] for every split song that still has WAV instruments."""
+        found = []
+        for r in self.lib.songs('all'):
+            if not stem_names(r):
+                continue
+            d = self._stem_dir(r['id'])
+            files = audio.wav_stems(d)
+            if files:
+                size = 0
+                for f in files:
+                    try:
+                        size += os.path.getsize(f)
+                    except OSError:
+                        pass
+                found.append((d, files, size))
+        return found
+
+    def _add_shrink_ui(self, L):
+        if self._shrinking:
+            L.addWidget(QLabel('Making separated instruments smaller… You can keep practising.', objectName='soft'))
+            return
+        if self._shrink_info is None:
+            self._shrink_info = self._wav_stem_dirs()
+        info = self._shrink_info
+        if not info:
+            return
+        total = sum(x[2] for x in info)
+        lab = QLabel('%d split song%s still use%s the large WAV format (%s). Converting %s to Opus saves about '
+                     '90%% of the space and makes songs load faster, with no difference you will hear.'
+                     % (len(info), '' if len(info) == 1 else 's', 's' if len(info) == 1 else '', fmt_bytes(total),
+                        'it' if len(info) == 1 else 'them'),
+                     objectName='soft')
+        lab.setWordWrap(True)
+        L.addWidget(lab)
+        L.addWidget(QPushButton('Make all separated instruments smaller', clicked=self.shrink_all_stems),
+                    0, Qt.AlignLeft)
+
+    def shrink_all_stems(self):
+        if self._shrinking:
+            return
+        info = self._wav_stem_dirs()
+        if not info:
+            self._shrink_info = []
+            self._build_stems_ui()
+            return
+        self._shrinking = True
+        self._build_stems_ui()
+
+        def work():
+            saved, failed, n = 0, 0, len(info)
+            for i, (d, files, _size) in enumerate(info):
+                self.bus.shrink_progress.emit('Making separated instruments smaller: song %d of %d…' % (i + 1, n))
+                for f in files:
+                    try:
+                        saved += audio.compress_stem(f)[1]
+                    except Exception:
+                        failed += 1
+            self.bus.shrink_done.emit(n, saved, '%d file%s could not be converted and were left as they are.'
+                                      % (failed, '' if failed == 1 else 's') if failed else '')
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_shrink_done(self, n, saved, err):
+        self._shrinking = False
+        self._shrink_info = None
+        self.status('Made the separated instruments of %d song%s smaller, freeing %s. %s'
+                    % (n, '' if n == 1 else 's', fmt_bytes(saved), err))
+        if self.song:
+            self._build_stems_ui()
 
     def _split_line(self, sp, line):
         if line.startswith('STAGE '):

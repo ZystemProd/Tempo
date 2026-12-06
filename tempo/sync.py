@@ -3,7 +3,7 @@
 Layout of the sync folder ("Tempo Library"):
 
     Songs/                     audio files (copied in when added)
-    stems/<uid>/<name>.wav     separated instruments
+    stems/<uid>/<name>.opus    separated instruments (.wav from Tempo 1.8 and older)
     data/songs/<uid>.json      one file per song: details, lyrics, analysis, ...
     data/collections/<uid>.json  one file per collection: name and song order
 

@@ -53,6 +53,62 @@ def write_wav(path, data, sr):
         w.writeframes(pcm.tobytes())
 
 
+STEM_EXTS = ('.opus', '.flac', '.wav')  # preferred first: small Opus files, older WAV ones still play
+
+
+def find_stem(folder, name):
+    """Path of a separated instrument file in folder, whatever format it was saved in, or None."""
+    for ext in STEM_EXTS:
+        f = os.path.join(folder, name + ext)
+        if os.path.exists(f):
+            return f
+    return None
+
+
+def _encode(src, dst, codec):
+    tmp = dst + '.part'
+    cmd = [ffmpeg_exe(), '-v', 'error', '-nostdin', '-y', '-i', src, '-vn'] + codec[:-1] + ['-f', codec[-1], tmp]
+    p = subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
+    if p.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        msg = p.stderr.decode('utf-8', 'replace').strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else 'Could not compress the file.')
+    os.replace(tmp, dst)
+
+
+# Opus at 160 kbit/s per instrument: about a tenth of a WAV, with no difference you can hear in practice.
+OPUS = ['-c:a', 'libopus', '-b:a', '160k', '-vbr', 'on', '-application', 'audio', 'ogg']
+FLAC = ['-c:a', 'flac', 'flac']  # fallback if this ffmpeg has no Opus encoder
+
+
+def compress_stem(wav):
+    """Replace a separated-instrument WAV with a much smaller Opus file (FLAC if Opus is unavailable).
+    The WAV is removed only once the new file is complete. Returns (new path, bytes saved)."""
+    base = os.path.splitext(wav)[0]
+    before = os.path.getsize(wav)
+    try:
+        dst = base + '.opus'
+        _encode(wav, dst, OPUS)
+    except RuntimeError:
+        dst = base + '.flac'
+        _encode(wav, dst, FLAC)
+    os.remove(wav)
+    return dst, before - os.path.getsize(dst)
+
+
+def wav_stems(folder):
+    """Separated-instrument WAV files in folder that can still be made smaller."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return [os.path.join(folder, n) for n in sorted(names)
+            if n.lower().endswith('.wav') and not n.startswith('.')]
+
+
 def export(path, data, sr):
     """Save as WAV, or as MP3/M4A/FLAC through ffmpeg depending on the extension."""
     ext = os.path.splitext(path)[1].lower()
