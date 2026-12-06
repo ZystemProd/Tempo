@@ -2986,10 +2986,28 @@ def dark_palette():
     return pal
 
 
+def app_icon():
+    """Tempo's icon (the split waveform), with a simpler drawing at the small sizes."""
+    icon = QIcon()
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets')
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        path = os.path.join(folder, 'icon-%d.png' % size)
+        if os.path.isfile(path):
+            icon.addFile(path, QSize(size, size))
+    return icon
+
+
 def main():
     QApplication.setApplicationName(APP)
     QApplication.setOrganizationName(APP)
+    if sys.platform == 'win32':
+        try:  # show Tempo's own icon in the taskbar, not Python's, when started from the scripts
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ZystemProd.Tempo')
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     app.setStyle(QStyleFactory.create('Fusion'))
     app.setPalette(dark_palette())
     app.setStyleSheet(QSS)

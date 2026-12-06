@@ -79,7 +79,9 @@ jobs:
           echo "${{ needs.version.outputs.runtime }}" > tempo_runtime.txt
           python -c "import tempo; print(tempo.__version__)" > tempo_version.txt
           SEP=":"; [ "$RUNNER_OS" = "Windows" ] && SEP=";"
-          pyinstaller --noconfirm --windowed --name Tempo \
+          ICON=packaging/icon/Tempo.ico; [ "$RUNNER_OS" = "macOS" ] && ICON=packaging/icon/Tempo.icns
+          pyinstaller --noconfirm --windowed --name Tempo --icon "$ICON" \
+            --add-data "tempo/assets${SEP}tempo/assets" \
             --collect-all imageio_ffmpeg --collect-all pylibrb --collect-data certifi \
             --exclude-module torch --exclude-module demucs \
             --add-data "tempo_runtime.txt${SEP}." --add-data "tempo_version.txt${SEP}." \
