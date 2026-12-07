@@ -3055,8 +3055,12 @@ def app_icon():
 def main():
     QApplication.setApplicationName(APP)
     QApplication.setOrganizationName(APP)
-    if sys.platform == 'win32':
-        try:  # show Tempo's own icon in the taskbar, not Python's, when started from the scripts
+    # Started from the scripts, Windows would group Tempo with Python and show Python's icon in the
+    # taskbar, so give it its own identity. The built Tempo.exe must not do this: its identity is
+    # the exe itself, so its taskbar button uses the icon built into Tempo.exe and stays together
+    # with a pinned Tempo instead of opening as a separate button with a different icon.
+    if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
+        try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ZystemProd.Tempo')
         except Exception:
