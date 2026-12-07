@@ -259,8 +259,8 @@ class Waveform(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(96)
-        self.setMaximumHeight(132)
+        self.setMinimumHeight(150)
+        self.setMaximumHeight(210)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -275,6 +275,9 @@ class Waveform(QWidget):
         self._sdrag = None
         self._find_rect = None
         self.finding = False
+        self._hover_x = None  # mouse x over the waveform: shows where a click would play from
+        self._hover_sec = -1  # section under the mouse in the marker strip
+        self._hover_find = False
         self.setToolTip('Click to jump. Drag to choose a passage to loop.')
 
     def set_data(self, peaks, dur):
@@ -335,8 +338,26 @@ class Waveform(QWidget):
                 self.section_loop.emit(i)
             self._sdrag = None
 
+    def _set_hover(self, x, sec, find):
+        if (x, sec, find) != (self._hover_x, self._hover_sec, self._hover_find):
+            self._hover_x, self._hover_sec, self._hover_find = x, sec, find
+            self.update()
+
+    def leaveEvent(self, e):
+        self._set_hover(None, -1, False)
+        super().leaveEvent(e)
+
     def mouseMoveEvent(self, e):
         x, y = e.position().x(), e.position().y()
+        if not self.dur:
+            self._set_hover(None, -1, False)
+        elif self._sdrag or self.drag:
+            self._set_hover(None, self._sdrag[0] if self._sdrag else -1, False)
+        elif y < self.STRIP:
+            self._set_hover(None, self._section_at(x) if self.sections else -1,
+                            bool(self._find_rect and self._find_rect.contains(e.position())))
+        else:
+            self._set_hover(x, -1, False)
         if self._sdrag:
             d = self._sdrag
             if d[2] and abs(x - d[1]) > 4:
@@ -421,8 +442,9 @@ class Waveform(QWidget):
             text = 'Finding sections…' if self.finding else 'Find sections'
             r = QRectF(4, 3, fm.horizontalAdvance(text) + 18, S - 6)
             p.setRenderHint(QPainter.Antialiasing, True)
-            p.setPen(QPen(QColor('#5a534c'), 1))
-            p.setBrush(QColor('#2a2624'))
+            hot = self._hover_find and not self.finding
+            p.setPen(QPen(QColor('#8a8178' if hot else '#5a534c'), 1))
+            p.setBrush(QColor('#3a3532' if hot else '#2a2624'))
             p.drawRoundedRect(r, 7, 7)
             p.setPen(QColor(SOFT if self.finding else INK))
             p.drawText(r, Qt.AlignCenter, text)
@@ -438,12 +460,17 @@ class Waveform(QWidget):
                 x0 = int(x(sec['t']))
                 x1 = int(x(secs[k + 1]['t'])) if k + 1 < len(secs) else W
                 col = QColor(sections_mod.color_for(sec['name']))
+                hot = k == self._hover_sec
                 band = QColor(col)
-                band.setAlpha(38)
+                band.setAlpha(80 if hot else 38)
                 p.fillRect(x0, 0, max(1, x1 - x0), S, band)
+                if hot:  # tint the whole section on the waveform too
+                    wash = QColor(col)
+                    wash.setAlpha(22)
+                    p.fillRect(x0, S, max(1, x1 - x0), base + 3 - S, wash)
                 line = QColor(col)
-                line.setAlpha(110)
-                p.fillRect(x0, 0, 1, base + 3, line)
+                line.setAlpha(230 if hot else 110)
+                p.fillRect(x0, 0, 2 if hot else 1, base + 3, line)
                 text = sec['name']
                 room = x1 - x0 - 6
                 if fm.horizontalAdvance(text) + 12 > room:
@@ -453,8 +480,13 @@ class Waveform(QWidget):
                     w = fm.horizontalAdvance(text) + 12
                     r = QRectF(x0 + 3, 3, w, S - 6)
                     p.setRenderHint(QPainter.Antialiasing, True)
-                    p.setPen(Qt.NoPen)
-                    p.setBrush(col)
+                    if hot:
+                        r.adjust(-1, -1, 1, 1)
+                        p.setPen(QPen(QColor('#ffffff'), 1.5))
+                        p.setBrush(col.lighter(118))
+                    else:
+                        p.setPen(Qt.NoPen)
+                        p.setBrush(col)
                     p.drawRoundedRect(r, 7, 7)
                     p.setPen(QColor('#141210'))
                     p.drawText(r, Qt.AlignCenter, text)
@@ -498,6 +530,29 @@ class Waveform(QWidget):
         pen.setWidth(3)
         p.setPen(pen)
         p.drawLine(int(x(self.pos)), 0, int(x(self.pos)), base + 3)
+        if self._hover_x is not None and self.dur and not self.drag:
+            # ghost playhead: where playback would start if you click here
+            hx = int(max(0, min(W - 1, self._hover_x)))
+            ghost = QColor('#ff4d6d')
+            ghost.setAlpha(150)
+            p.setPen(QPen(ghost, 1, Qt.DashLine))
+            p.drawLine(hx, S, hx, base + 3)
+            f = QFont()
+            f.setPixelSize(11)
+            f.setBold(True)
+            p.setFont(f)
+            fm = QFontMetrics(f)
+            text = fmt(self._t(self._hover_x), tenths=True)
+            w = fm.horizontalAdvance(text) + 10
+            lx = hx + 5 if hx + 5 + w <= W else hx - 5 - w
+            r = QRectF(lx, base - 16, w, 15)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(20, 18, 16, 215))
+            p.drawRoundedRect(r, 4, 4)
+            p.setPen(QColor('#ffd5dc'))
+            p.drawText(r, Qt.AlignCenter, text)
+            p.setRenderHint(QPainter.Antialiasing, False)
         p.end()
 
 
