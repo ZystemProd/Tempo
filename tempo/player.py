@@ -3,7 +3,15 @@ import threading
 
 import numpy as np
 
+from .audio import Pcm16
 from .stretch import make_engine
+
+
+def _take(a, idx):
+    """float32 samples of a (a Pcm16 or a float array) at frame indices idx."""
+    if isinstance(a, Pcm16):
+        return a.take(idx)
+    return a[idx].astype(np.float32, copy=True)
 
 
 class Source:
@@ -44,9 +52,12 @@ class Source:
                 g = self.gains.get(name, 1.0)
                 if g == 0 or len(a) == 0:
                     continue
-                y += a[np.minimum(ii, len(a) - 1)] * np.float32(g)
+                part = _take(a, np.minimum(ii, len(a) - 1))
+                if g != 1.0:
+                    part *= np.float32(g)
+                y += part
         else:
-            y = self.main[ii].astype(np.float32, copy=True)
+            y = _take(self.main, ii)
         y[~valid] = 0.0
         return y
 

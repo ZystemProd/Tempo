@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import wave
 
 import numpy as np
@@ -41,6 +42,80 @@ def decode(path, sr):
     a = np.frombuffer(p.stdout, dtype='<f4')
     a = a[: len(a) - (len(a) % 2)]
     return a.reshape(-1, 2)
+
+
+class Pcm16:
+    """Stereo audio of shape (frames, 2) kept as 16-bit numbers: half the memory of float32.
+
+    Values are stored with 6 dB of headroom (full scale is 2.0), so loud masters and separated
+    instruments that go a little over 1.0 are kept as they are. That leaves a noise floor about
+    90 dB below full scale, well under anything you can hear."""
+    SCALE = 2.0 / 32767.0
+
+    def __init__(self, data):
+        self.data = data
+
+    @classmethod
+    def from_float(cls, x):
+        y = np.empty(x.shape, dtype=np.int16)
+        np.clip(np.rint(np.asarray(x, dtype=np.float32) * np.float32(1.0 / cls.SCALE)), -32767, 32767,
+                out=y, casting='unsafe')
+        return cls(y)
+
+    def __len__(self):
+        return len(self.data)
+
+    @property
+    def shape(self):
+        return self.data.shape
+
+    @property
+    def nbytes(self):
+        return self.data.nbytes
+
+    def take(self, idx):
+        """Float32 samples at the given frame indices (or slice), shape (len, 2)."""
+        y = self.data[idx].astype(np.float32)
+        y *= np.float32(self.SCALE)
+        return y
+
+    def to_float(self):
+        return self.take(slice(None))
+
+
+def as_float(a):
+    """A float32 (frames, 2) array from either a Pcm16 or a plain array."""
+    return a.to_float() if isinstance(a, Pcm16) else np.asarray(a, dtype=np.float32)
+
+
+def decode_compact(path, sr):
+    """Like decode(), but returns a Pcm16 and never holds the whole song as float32,
+    so a 4-minute song needs about 46 MB instead of 92 MB (plus a short peak while reading)."""
+    cmd = [ffmpeg_exe(), '-v', 'error', '-nostdin', '-i', path, '-vn',
+           '-f', 'f32le', '-acodec', 'pcm_f32le', '-ac', '2', '-ar', str(int(sr)), '-']
+    chunk = int(sr) * 8 * 4  # about four seconds of float32 stereo per read
+    parts, rest = [], b''
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL,
+                             creationflags=_NO_WINDOW)
+        try:
+            while True:
+                buf = p.stdout.read(chunk)
+                if not buf:
+                    break
+                buf = rest + buf
+                k = len(buf) - len(buf) % 8
+                rest = buf[k:]
+                if k:
+                    parts.append(Pcm16.from_float(np.frombuffer(buf[:k], dtype='<f4').reshape(-1, 2)).data)
+        finally:
+            p.stdout.close()
+            code = p.wait()
+        if code != 0 or not parts:
+            err.seek(0)
+            msg = err.read().decode('utf-8', 'replace').strip().splitlines()
+            raise RuntimeError(msg[-1] if msg else 'Could not decode the file.')
+    return Pcm16(np.concatenate(parts) if len(parts) > 1 else parts[0])
 
 
 def write_wav(path, data, sr):
@@ -84,9 +159,11 @@ OPUS = ['-c:a', 'libopus', '-b:a', '160k', '-vbr', 'on', '-application', 'audio'
 FLAC = ['-c:a', 'flac', 'flac']  # fallback if this ffmpeg has no Opus encoder
 
 
-def compress_stem(wav):
+def compress_stem(wav, dest_dir=None):
     """Replace a separated-instrument WAV with a much smaller Opus file (FLAC if Opus is unavailable).
-    The WAV is removed only once the new file is complete. Returns (new path, bytes saved)."""
+    The WAV is removed only once the new file is complete. With dest_dir, the small file is made next
+    to the WAV and then moved into dest_dir (for example the synced library), replacing any older copy
+    of that instrument there in another format. Returns (new path, bytes saved)."""
     base = os.path.splitext(wav)[0]
     before = os.path.getsize(wav)
     try:
@@ -96,7 +173,30 @@ def compress_stem(wav):
         dst = base + '.flac'
         _encode(wav, dst, FLAC)
     os.remove(wav)
-    return dst, before - os.path.getsize(dst)
+    saved = before - os.path.getsize(dst)
+    if dest_dir:
+        dst = move_stem_into(dst, dest_dir)
+    return dst, saved
+
+
+def move_stem_into(f, dest_dir):
+    """Move a finished instrument file into dest_dir: copied under a temporary name first so a
+    sync app never sees half a file, and older copies of the same instrument are removed."""
+    os.makedirs(dest_dir, exist_ok=True)
+    name = os.path.basename(f)
+    stem, ext = os.path.splitext(name)
+    final = os.path.join(dest_dir, name)
+    part = final + '.part'
+    shutil.copyfile(f, part)
+    os.replace(part, final)
+    os.remove(f)
+    for other in STEM_EXTS:
+        if other != ext:
+            try:
+                os.remove(os.path.join(dest_dir, stem + other))
+            except OSError:
+                pass
+    return final
 
 
 def wav_stems(folder):
@@ -149,7 +249,11 @@ def peaks(data, cols=1600):
     n = len(data)
     if n == 0:
         return np.zeros(cols, dtype=np.float32)
-    mono = np.abs(data[:, 0]) + np.abs(data[:, 1])
+    if isinstance(data, Pcm16):  # stored values are never -32768, so abs() can't overflow
+        d = data.data
+        mono = (np.abs(d[:, 0]).astype(np.int32) + np.abs(d[:, 1])).astype(np.float32)
+    else:
+        mono = np.abs(data[:, 0]) + np.abs(data[:, 1])
     edges = np.linspace(0, n, cols + 1).astype(np.int64)
     out = np.maximum.reduceat(mono, edges[:-1]) if n >= cols else np.interp(np.linspace(0, n - 1, cols), np.arange(n), mono)
     m = float(out.max()) or 1.0
