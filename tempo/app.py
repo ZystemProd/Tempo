@@ -3,12 +3,15 @@ import bisect
 import heapq
 import importlib.util
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QProcess, QSettings,
@@ -265,6 +268,7 @@ class Waveform(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.peaks = None
+        self._bars = None
         self.dur = 0.0
         self.pos = 0.0
         self.loop = (None, None, False)
@@ -282,11 +286,39 @@ class Waveform(QWidget):
 
     def set_data(self, peaks, dur):
         self.peaks, self.dur = peaks, dur
+        self._bars = None
         self.update()
 
+    def _px(self, t):
+        return int(t / self.dur * self.width()) if self.dur else 0
+
     def set_pos(self, p):
-        self.pos = p
-        self.update()
+        # Called 30 times a second: only redraw when the playhead actually moves a pixel,
+        # so a paused song (or a slow one on a wide window) costs next to nothing.
+        old, self.pos = self.pos, p
+        if self._px(p) != self._px(old):
+            self.update()
+
+    def _bar_images(self, W, H, mid, amp):
+        """The waveform bars drawn once in both colours (played and not yet played) and reused
+        until the song or the widget size changes."""
+        dpr = self.devicePixelRatioF()
+        key = (W, H, dpr, id(self.peaks))
+        if self._bars is None or self._bars[0] != key:
+            n = len(self.peaks)
+            imgs = []
+            for col in (QColor(INK), QColor('#6f675d')):
+                pm = QPixmap(max(1, int(W * dpr)), max(1, int(H * dpr)))
+                pm.setDevicePixelRatio(dpr)
+                pm.fill(Qt.transparent)
+                q = QPainter(pm)
+                for i in range(0, W, 2):
+                    v = float(self.peaks[min(n - 1, int(i / W * n))]) * amp * 0.95 + 0.5
+                    q.fillRect(i, int(mid - v), 1, max(1, int(2 * v)), col)
+                q.end()
+                imgs.append(pm)
+            self._bars = (key, imgs[0], imgs[1])
+        return self._bars[1], self._bars[2]
 
     def set_loop(self, a, b, on):
         self.loop = (a, b, on)
@@ -499,12 +531,14 @@ class Waveform(QWidget):
             p.fillRect(int(x(a)), S, max(1, int(x(b) - x(a))), base + 3 - S,
                        QColor(76, 201, 240, 60) if on else QColor(255, 255, 255, 18))
         if self.peaks is not None and len(self.peaks):
-            px = x(self.pos)
-            n = len(self.peaks)
-            played, rest = QColor(INK), QColor('#6f675d')
-            for i in range(0, W, 2):
-                v = float(self.peaks[min(n - 1, int(i / W * n))]) * amp * 0.95 + 0.5
-                p.fillRect(i, int(mid - v), 1, max(1, int(2 * v)), played if i < px else rest)
+            played, rest = self._bar_images(W, H, mid, amp)
+            pw = max(0, min(W, math.ceil(x(self.pos))))  # columns i < playhead are "played"
+            if pw < W:
+                p.drawPixmap(QRectF(pw, 0, W - pw, H), rest, QRectF(pw * rest.devicePixelRatio(), 0,
+                             (W - pw) * rest.devicePixelRatio(), H * rest.devicePixelRatio()))
+            if pw > 0:
+                p.drawPixmap(QRectF(0, 0, pw, H), played, QRectF(0, 0, pw * played.devicePixelRatio(),
+                             H * played.devicePixelRatio()))
         p.setPen(QColor('#7d756a'))
         f = QFont()
         f.setPointSize(9)
@@ -2250,7 +2284,7 @@ class MainWindow(QMainWindow):
             # The song itself first, so it can play straight away; the separated instruments are read
             # afterwards (all at once, one ffmpeg each) and switched in when they are ready.
             try:
-                a = audio.decode(s['path'], sr)
+                a = audio.decode_compact(s['path'], sr)
                 self.bus.loaded.emit(tok, a, {}, audio.peaks(a))
             except Exception as e:
                 self.bus.load_failed.emit(tok, str(e))
@@ -2261,7 +2295,7 @@ class MainWindow(QMainWindow):
 
             def one(n, f):
                 try:
-                    stems[n] = audio.decode(f, sr)
+                    stems[n] = audio.decode_compact(f, sr)
                 except Exception:
                     pass
 
@@ -2694,6 +2728,10 @@ class MainWindow(QMainWindow):
             return
         sid = self.song['id']
         out = self._stem_dir(sid)
+        # The splitter writes big WAVs; they go to a local folder first and only the finished small
+        # files are moved into the library, so a sync app (Google Drive) never uploads the WAVs.
+        work_dir = os.path.join(data_dir(), 'stems-work', str(sid))
+        shutil.rmtree(work_dir, ignore_errors=True)
         model = self.stem_model.currentData()
         prog = os.path.join(data_dir(), 'stems-progress-%d.txt' % sid)
         try:
@@ -2701,7 +2739,7 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
         proc = QProcess(self)
-        program, args = addons.command(data_dir(), [self.song['path'], out, model, prog])
+        program, args = addons.command(data_dir(), [self.song['path'], work_dir, model, prog])
         proc.setProgram(program)
         proc.setArguments(args)
         proc.setWorkingDirectory(os.path.dirname(program) if updater.FROZEN else updater.APP_DIR)
@@ -2736,11 +2774,19 @@ class MainWindow(QMainWindow):
                 self._render_split()
 
                 def shrink():
-                    for f in audio.wav_stems(out):
+                    def one(f):
                         try:
-                            audio.compress_stem(f)
-                        except Exception:
-                            pass  # the WAV stays and still plays
+                            audio.compress_stem(f, out)
+                        except Exception:  # keep the WAV: it still plays
+                            try:
+                                audio.move_stem_into(f, out)
+                            except Exception:
+                                pass
+
+                    files = audio.wav_stems(work_dir)
+                    with ThreadPoolExecutor(max_workers=max(1, min(len(files), os.cpu_count() or 2))) as ex:
+                        list(ex.map(one, files))
+                    shutil.rmtree(work_dir, ignore_errors=True)
                     self.bus.stems_saved.emit(sid, sp)
 
                 threading.Thread(target=shrink, daemon=True).start()
@@ -2750,6 +2796,13 @@ class MainWindow(QMainWindow):
                     pass
                 return
             self._split = None
+            if isinstance(res, list):
+                for f in audio.wav_stems(work_dir):
+                    try:
+                        audio.move_stem_into(f, out)
+                    except Exception:
+                        pass
+            shutil.rmtree(work_dir, ignore_errors=True)
             if isinstance(res, list):
                 self.lib.update(sid, stems=json.dumps(res))
                 mins = (time.time() - sp['t0']) / 60
