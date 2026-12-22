@@ -1,6 +1,6 @@
 # Tempo
 
-A practice player and song library for musicians. Slow songs down or speed them up without changing the pitch (Rubber Band R3 engine), loop passages, transpose, follow along with synced lyrics, and split songs into instruments.
+A practice player and song library for musicians. Slow songs down or speed them up without changing the pitch (Rubber Band R3 engine), loop passages, transpose, follow along with synced lyrics, see a lead sheet with the chords of every bar, and split songs into instruments.
 
 Works on Windows and Mac.
 
@@ -29,4 +29,4 @@ Pushes that don't change the version don't publish anything.
 
 ## Credits
 
-Time stretching by [Rubber Band Library](https://breakfastquay.com/rubberband/) via `pylibrb`. Lyrics from [LRCLIB](https://lrclib.net). Instrument separation by [Demucs](https://github.com/facebookresearch/demucs).
+Time stretching by [Rubber Band Library](https://breakfastquay.com/rubberband/) via `pylibrb`. Lyrics from [LRCLIB](https://lrclib.net). Instrument separation by [Demucs](https://github.com/facebookresearch/demucs). Chord recognition with the model of [Jiang et al., ISMIR 2019](https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition).

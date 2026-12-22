@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS collection_songs(
 """
 
 EDITABLE = {'title', 'artist', 'album', 'duration', 'favorite', 'bpm', 'key', 'tags', 'notes',
-            'speed', 'semis', 'loops', 'stems', 'lyrics', 'analysis', 'sections', 'last_played', 'play_count', 'path'}
+            'speed', 'semis', 'loops', 'stems', 'lyrics', 'analysis', 'sections', 'leadsheet', 'last_played', 'play_count', 'path'}
 
 
 class Library:
@@ -49,7 +49,8 @@ class Library:
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute('PRAGMA table_info(songs)')}
         for col, decl in (('lyrics', "TEXT DEFAULT ''"), ('analysis', "TEXT DEFAULT ''"),
-                          ('uid', 'TEXT'), ('modified', 'REAL DEFAULT 0'), ('sections', "TEXT DEFAULT ''")):
+                          ('uid', 'TEXT'), ('modified', 'REAL DEFAULT 0'), ('sections', "TEXT DEFAULT ''"),
+                          ('leadsheet', "TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute('ALTER TABLE songs ADD COLUMN %s %s' % (col, decl))
         ccols = {r[1] for r in self.db.execute('PRAGMA table_info(collections)')}
@@ -321,7 +322,8 @@ class Library:
                 if (row['modified'] or 0) > mod:
                     self._export_song(row['id'])  # ours is newer: make sure the folder has it
                 continue
-            vals = {k: rec.get(k) for k in SONG_FIELDS}
+            # Tempo 1.9 and older write no 'leadsheet': keep ours then
+            vals = {k: rec.get(k) for k in SONG_FIELDS if k in rec or k != 'leadsheet'}
             vals['play_count'] = vals['play_count'] or 0
             vals['favorite'] = vals['favorite'] or 0
             other = self.db.execute('SELECT id FROM songs WHERE path=? AND id<>?', (path, row['id'])).fetchone()

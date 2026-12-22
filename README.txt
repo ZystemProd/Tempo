@@ -73,6 +73,11 @@ Player (double-click a song)
     Page Up / Page Down jump to the previous / next section.
   - Loop: Set A / Set B, or drag across the waveform.
   - Each song opens at 100% speed, original pitch and no loop.
+  - "Lead sheet" opens a window with the bars and chords of every section,
+    following the music. The first time it listens to the song for about a
+    minute. Click a bar to play from it, double-click to change its chords,
+    right-click to rename or move sections. If the bars are wrong, change
+    "Beats per bar" or move the bar lines at the top. Chords follow "Pitch".
   - "Export..." saves the song as MP3/WAV/M4A/FLAC with your current
     speed, pitch and instrument mix (muted / solo / volume of separated
     parts), for the whole song or just the loop. Handy for students.
