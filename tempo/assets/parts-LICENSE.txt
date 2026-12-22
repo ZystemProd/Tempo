@@ -1,0 +1,15 @@
+parts.npz: a network that finds the parts of a song (intro, verse, chorus, ...), trained for Tempo.
+
+Training data
+-------------
+Section labels: the Harmonix Set, https://github.com/urinieto/harmonixset
+  O. Nieto, M. McCallum, M. Davies, A. Robertson, A. Stark, E. Egozy: "The Harmonix Set: Beats, Downbeats,
+  and Functional Segment Annotations of Western Popular Music", ISMIR 2019.
+  MIT License, Copyright (c) 2019 Oriol Nieto.
+
+Spectrograms: "Beat This! Spectrograms for Beat and Downbeat Tracking", J. Schlueter and F. Foscarin,
+  Johannes Kepler University Linz, 2024, https://zenodo.org/records/13922116
+  Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+  Changes: reduced to averages per bar; only the network trained on them is included here.
+
+Bar lines: "Beat This! Annotations", https://github.com/CPJKU/beat_this_annotations

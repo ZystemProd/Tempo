@@ -29,4 +29,4 @@ Pushes that don't change the version don't publish anything.
 
 ## Credits
 
-Time stretching by [Rubber Band Library](https://breakfastquay.com/rubberband/) via `pylibrb`. Lyrics from [LRCLIB](https://lrclib.net). Instrument separation by [Demucs](https://github.com/facebookresearch/demucs). Chord recognition with the model of [Jiang et al., ISMIR 2019](https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition).
+Time stretching by [Rubber Band Library](https://breakfastquay.com/rubberband/) via `pylibrb`. Lyrics from [LRCLIB](https://lrclib.net). Instrument separation by [Demucs](https://github.com/facebookresearch/demucs). Chord recognition with the model of [Jiang et al., ISMIR 2019](https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition) and [BTC, ISMIR 2019](https://github.com/jayg996/BTC-ISMIR19).

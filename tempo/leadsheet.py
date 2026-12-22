@@ -1,8 +1,7 @@
 """Lead sheet: the bars of every section with their chords.
 
 * analyse() runs in the background process. It recognises the chords (chords.py), finds the beats and
-  bar lines (beats.py), and finds sections as stretches of bars whose
-  chords and sound come back. The result is stored with the song's analysis under 'sheet'.
+  bar lines (beats.py), and finds the sections from the sound of the bars (parts.py). The result is stored with the song's analysis under 'sheet'.
 * build() turns that, the section markers and the user's own changes into bars, sections and rows.
 
 The user's changes are stored per song: {'meter': beats per bar, 'shift': beats, 'per_row': bars,
@@ -16,8 +15,10 @@ import numpy as np
 
 from . import beats as beats_mod
 from . import chords as chords_mod
+from . import parts as parts_mod
+from . import progress
 
-VERSION = 2
+VERSION = 3
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -146,105 +147,38 @@ def _unit(X):
     return X / (np.linalg.norm(X, axis=-1, keepdims=True) + 1e-9)
 
 
-def _find_sections(harmony, sound):
-    """harmony: (bars, features) of the chords, sound: (bars, features) of the tone colour.
-    Returns (first bar of every section, letter number of every section, boundary strength per bar)."""
-    n = len(harmony)
-    if n < 8:
-        return [0], [0], np.zeros(n)
-    H = _unit(harmony) @ _unit(harmony).T
-    Z = _unit(sound) @ _unit(sound).T
-    # 1. where the sound or harmony changes
-    cut = np.zeros(n)
-    for S, w in ((Z, 1.0), (H, 0.5)):
-        nov = np.zeros(n)
-        for i in range(2, n - 1):
-            k = min(4, i, n - i)
-            a, b = slice(i - k, i), slice(i, i + k)
-            nov[i] = max(0.0, (S[a, a].mean() + S[b, b].mean()) / 2 - S[a, b].mean())
-        cut += w * nov / (nov.max() + 1e-9)
-    # 2. where a repeated stretch of chords starts or ends
-    rep = np.zeros(n + 1)
-    same = (H > 0.8) & (Z > -0.2)
-    for lag in range(4, n):
-        d = np.r_[False, np.diagonal(same, lag), False].astype(int)
-        e = np.flatnonzero(np.diff(d))
-        for a, b in zip(e[::2], e[1::2]):
-            if b - a >= 4:
-                for x in (a, a + lag, b, b + lag):
-                    rep[x] += 1
-    rep = rep[:n]
-    rep[0] = 0
-    cut += 0.8 * rep / (rep.max() + 1e-9)
-    # 3. where other parts of the song start or stop being alike: row i of `alike` says how alike bar i is
-    # to the bar any number of bars earlier or later
-    for S in (np.maximum(0, H - 0.5) * 2, np.maximum(0, Z)):
-        alike = np.zeros((n, 2 * n))
-        for i in range(n):
-            alike[i, n - i:2 * n - i] = S[i]
-        cum = np.vstack([np.zeros(2 * n), np.cumsum(alike, axis=0)])
-        nov = np.zeros(n)
-        for i in range(2, n - 1):
-            k = min(4, i, n - i)
-            nov[i] = np.linalg.norm(cum[i + k] - 2 * cum[i] + cum[i - k]) / k
-        nov = np.maximum(0, nov - np.median(nov))
-        cut += 0.5 * nov / (nov.max() + 1e-9)
-    # 4. the best division: strong boundaries, usual lengths, not too many sections
-    best = np.full(n + 1, -np.inf)
-    best[0] = 0.0
-    prev = np.zeros(n + 1, dtype=int)
-    for j in range(1, n + 1):
-        for i in range(max(0, j - 32), j):
-            s = best[i] + (cut[i] if i else 0.0) - 0.8 - 1.65 * _length_cost(j - i) - 0.1 * max(0, j - i - 16)
-            if s > best[j]:
-                best[j], prev[j] = s, i
-    starts = []
-    j = n
-    while j > 0:
-        j = int(prev[j])
-        starts.append(j)
-    starts = starts[::-1]
-    # 5. sections with the same chords and a similar sound get the same letter
-    ends = starts[1:] + [n]
-    seg = list(zip(starts, ends))
-    labels, first = [], []
-    for a, b in seg:
-        found = None
-        score = 0.0
-        for k, (c, d) in enumerate(first):
-            m = min(b - a, d - c)
-            if m < 0.5 * max(b - a, d - c):
-                continue
-            h = np.diagonal(H[a:a + m, c:c + m]).mean()
-            z = float(_unit(sound[a:b].mean(axis=0)) @ _unit(sound[c:d].mean(axis=0)))
-            if h > 0.8 and z > 0.0 and h + 0.3 * z > score:
-                found, score = k, h + 0.3 * z
-        if found is None:
-            first.append((a, b))
-            found = len(first) - 1
-        labels.append(found)
-    # two short halves of one section read better as one
-    k = len(starts) - 1  # from the end, so that an intro stays on its own
-    while k > 0:
-        if labels[k] == labels[k - 1] and (starts + [n])[k + 1] - starts[k - 1] <= 8:
-            del starts[k], labels[k]
-        k -= 1
-    return starts, labels, cut / (cut.max() + 1e-9)
+def _part_names(kinds):
+    """Names for the parts; verses are numbered when there are several."""
+    names, verses = [], 0
+    for k in kinds:
+        name = parts_mod.NAMES[k]
+        if name == 'Verse' and kinds.count(k) > 1:
+            verses += 1
+            name = 'Verse %d' % verses
+        names.append(name)
+    return names
 
 
-def analyse(mono, P=None, act=None, band=None):
+def analyse(mono, P=None, act=None, band=None, P2=None):
     """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
-    named A, B, C...). band: the same song without drums and vocals, if
-    there is one. P, act: the output of the two networks, when it is already known."""
-    from . import analysis
+    named Verse 1, Chorus...). band: the same song without drums and vocals, if
+    there is one. P, act, P2: the output of the chord, beat and second chord network, when already known."""
     mono = np.asarray(mono, dtype=np.float32)
     duration = len(mono) / chords_mod.SR
+    if band is not None and abs(len(band) - len(mono)) >= chords_mod.SR:
+        band = None
+
+    def heard(network):
+        A = network(mono)
+        if band is not None:  # drums and vocals hide chords
+            B = network(np.asarray(band, dtype=np.float32))
+            n = min(len(A), len(B))
+            A[:n] = (A[:n] + B[:n]) / 2
+        return A
     if P is None:
-        P = chords_mod.probabilities(mono)
-        if band is not None and abs(len(band) - len(mono)) < chords_mod.SR:  # drums and vocals hide chords
-            Q = chords_mod.probabilities(np.asarray(band, dtype=np.float32))
-            n = min(len(P), len(Q))
-            P[:n] = (P[:n] + Q[:n]) / 2
+        P = heard(chords_mod.probabilities)
+    if P2 is None:
+        P2 = heard(chords_mod.probabilities2)
     if act is None:
         act = beats_mod.activations(mono)
     change = _chord_changes(P)[:len(act)]
@@ -262,7 +196,7 @@ def analyse(mono, P=None, act=None, band=None):
     if meter % 2 == 0:  # the middle of the bar
         pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
     pen[starts] = 9.0
-    names, scores = chords_mod.beat_scores(P, edges)
+    names, scores = chords_mod.beat_scores(P, edges, P2)
     fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
     scores[:, 0] -= np.diff(fr)  # 'no chord' has to be clear: quiet chords make the network doubt
     seventh = np.array([mean(P[:, 86:89], a, b) for a, b in zip(fr[:-1], fr[1:])])
@@ -279,25 +213,18 @@ def analyse(mono, P=None, act=None, band=None):
     out = {'version': VERSION, 'meter': meter, 'bar1': round(bar1, 3), 'lines': lines,
            'beats': [round(float(t), 3) for t in beats], 'chords': chords,
            'start': round(start, 3), 'end': round(end, 3)}
-    # sections
-    M = analysis._spectrogram(mono) @ analysis._mel_bands()
-    T = np.log1p(1000.0 * M / (M.max() + 1e-9))
+    progress.step('sections')
     bars = [i for i in starts if start - 1e-3 <= beats[i] < end - 1e-3]
     if len(bars) >= 2:
         be = np.r_[beats[bars], end]
-        har, snd = [], []
-        for a, b in zip(be[:-1], be[1:]):
-            m = (a + b) / 2
-            c = lambda t: int(np.clip(round(t * chords_mod.SR / chords_mod.HOP), 0, len(P)))
-            har.append(np.r_[mean(P[:, :73], c(a), c(m)), mean(P[:, :73], c(m), c(b))])
-            s = lambda t: int(np.clip(round(t * analysis.FPS), 0, len(T)))
-            snd.append(mean(T, s(a), s(b)))
-        snd = np.array(snd)
-        snd = (snd - snd.mean(axis=0)) / (snd.std(axis=0) + 0.05)
-        starts, labels, cut = _find_sections(np.array(har), snd)
+        if len(bars) >= 8:
+            first, kinds, cut = parts_mod.find(mono, be)
+            names = _part_names(kinds)
+        else:  # too short to have parts
+            first, names, cut = [0], ['A'], np.zeros(len(bars))
         out['cuts'] = [[round(float(t), 2), round(float(c), 2)] for t, c in zip(be[:-1], cut)]
-        out['segments'] = [{'t': 0.0 if k == 0 else round(float(be[a]), 2), 'label': chr(65 + min(lab, 25))}
-                           for k, (a, lab) in enumerate(zip(starts, labels))]
+        out['segments'] = [{'t': 0.0 if k == 0 else round(float(be[a]), 2), 'label': name}
+                           for k, (a, name) in enumerate(zip(first, names))]
     return out
 
 

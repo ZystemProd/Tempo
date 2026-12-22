@@ -3,6 +3,7 @@ import threading
 
 import numpy as np
 
+from . import devices
 from .audio import Pcm16
 from .stretch import make_engine
 
@@ -86,6 +87,7 @@ class Player:
     def __init__(self):
         import sounddevice as sd
         self.sd = sd
+        self.device = devices.default_output()  # the output Tempo plays through
         try:
             self.sr = int(sd.query_devices(kind='output')['default_samplerate']) or 44100
         except Exception:
@@ -183,9 +185,10 @@ class Player:
     # ---- stream ----
     def _ensure_stream(self):
         if self.stream is None:
-            self.stream = self.sd.OutputStream(samplerate=self.sr, channels=2, dtype='float32',
-                                               blocksize=1024, latency='high', callback=self._cb)
-            self.stream.start()
+            stream = self.sd.OutputStream(samplerate=self.sr, channels=2, dtype='float32',
+                                          blocksize=1024, latency='high', callback=self._cb)
+            stream.start()
+            self.stream = stream
 
     def _cb(self, outdata, frames, t, status):
         with self.lock:
@@ -243,10 +246,48 @@ class Player:
                 self.playing = False
             outdata[:] = out * np.float32(self.volume)
 
-    def close(self):
+    def stream_lost(self):
+        """True if the open stream died by itself, e.g. its device was unplugged and plugged back in."""
+        try:
+            return self.stream is not None and not self.stream.active
+        except Exception:
+            return True
+
+    def switch_output(self, resume=True):
+        """Move to the output the computer uses now, going on from what was last heard. With
+        resume=False it stays paused, and the sound card is opened again at the next play."""
+        with self.lock:
+            opened = self.stream is not None
+            was_playing = self.playing
+            if was_playing and not self.ci_left:
+                pos = self.position()
+            else:
+                pos = None
+            self.playing = False
+        # not under the lock: closing waits for the callback, which needs the lock
+        self.close(now=True)
+        # PortAudio only looks for devices when it starts, so restart it
+        self.sd._terminate()
+        self.sd._initialize()
+        self.device = devices.default_output()
+        with self.lock:
+            if pos is not None:
+                self._seek_samples(pos * self.sr)
+            if not resume:
+                self.ci_left = 0
+        if resume and opened:
+            self._ensure_stream()
+            with self.lock:
+                self.playing = was_playing
+
+    def close(self, now=False):
+        """Close the sound card; now=True drops what is still queued instead of playing it out."""
         if self.stream is not None:
             try:
-                self.stream.stop()
+                self.stream.abort() if now else self.stream.stop()
+            except Exception:
+                pass
+            try:
                 self.stream.close()
             except Exception:
                 pass

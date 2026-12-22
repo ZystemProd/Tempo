@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from . import __version__, addons, analysis, audio, leadsheet, lyrics, updater
+from . import __version__, addons, analysis, audio, devices, leadsheet, lyrics, progress, updater
 from . import sections as sections_mod
 from .leadsheet_view import LeadSheetWindow
 from .sync import SyncFolder, resolve_root
@@ -245,6 +245,7 @@ class Bus(QObject):
     stems_saved = Signal(int, object)
     shrink_progress = Signal(str)
     shrink_done = Signal(int, int, str)
+    output = Signal(object, object)
 
 
 # ---------------------------------------------------------------- waveform
@@ -913,6 +914,7 @@ class Analyzer:
         self.q = []
         self.pending = set()
         self.seq = 0
+        self.now = (None, '')  # the song whose lead sheet is being made, and its progress file
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -926,6 +928,11 @@ class Analyzer:
             heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections, stems))
             self.pending.add(key)
             self.cv.notify()
+
+    def progress(self, sid):
+        """How far the lead sheet of this song is: (0..1, what is going on), or None while it waits."""
+        now, path = self.now
+        return progress.read(path) if now == sid else None
 
     @staticmethod
     def _command(args):
@@ -947,7 +954,8 @@ class Analyzer:
                 args = ['--analyze', path, out] + (['sections'] if sections else [])
                 env = None
                 if sections == 'sheet':  # see analysis.analyze
-                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems)
+                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems, TEMPO_PROGRESS=out + '.progress')
+                    self.now = (sid, out + '.progress')
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
                 subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -959,10 +967,12 @@ class Analyzer:
             except Exception as e:
                 self.bus.analyzed.emit(sid, None, str(e) or type(e).__name__)
             finally:
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
+                self.now = (None, '')
+                for f in (out, out + '.progress', out + '.progress.tmp'):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
             time.sleep(0.3)
 
 
@@ -1018,6 +1028,7 @@ class MainWindow(QMainWindow):
         self.sheet = None
         self._sheet_busy = set()
         self._sheet_error = {}
+        self._sheet_read = 0.0  # when the progress was last looked at
         self._refresh_later = QTimer(self, singleShot=True, interval=600, timeout=self.refresh)
         self.player = Player()
         self.song = None
@@ -1070,6 +1081,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(4000, lambda: self.check_updates(manual=False))
         self._build_stems_ui()
         self._update_player_ui()
+        self._output_box = None  # the open "switch output?" question
+        self._output_asked = self._output_kept = None  # the output it is about / the one last turned down
+        self.bus.output.connect(self._on_output)
+        self.output_watch = devices.Watcher(lambda: self.player.device, self.bus.output.emit)
 
     # ---------- layout ----------
     def _build(self):
@@ -2057,8 +2072,7 @@ class MainWindow(QMainWindow):
             if self._sheet_error.get(s['id']):
                 w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
                 return
-            w.show_message('Listening to the chords and sections…\nThis takes a minute or so the first time. '
-                           'You can keep playing.')
+            w.show_progress(*(self.analyzer.progress(s['id']) or (0.0, 'Starting…')))
             if s['id'] not in self._sheet_busy:
                 self._sheet_busy.add(s['id'])
                 self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True,
@@ -2639,6 +2653,81 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, 'Sound problem', 'Could not start the sound output:\n%s' % e)
         self._update_player_ui()
 
+    # ---------- sound output ----------
+    def _on_output(self, now, gone):
+        """Every second: the output the computer uses now, and Tempo's own if it was disconnected."""
+        p = self.player
+        if p.stream is None:  # nothing playing through the old one, so no need to ask
+            if p.device is None or now.key != p.device.key:
+                self._close_output_box()
+                self._switch_output()
+            return
+        lost = p.stream_lost() or (gone is not None and p.device is not None and gone.key == p.device.key)
+        if lost:  # stay paused: music should not suddenly come out of the speakers
+            self._close_output_box()
+            old = p.device.name if p.device else ''
+            if self._switch_output(resume=False):
+                self.status('%s was disconnected. Press play to go on through %s.' % (
+                    old or 'The sound output', p.device.name if p.device and p.device.name else 'the current output'))
+            return
+        if p.device is None or now.key == p.device.key:
+            self._output_kept = None
+            self._close_output_box()
+            return
+        if now.key == self._output_kept:
+            return
+        if self._output_box is not None:
+            if now.key == self._output_asked:
+                return
+            self._close_output_box()
+        if QApplication.activeModalWidget() is None:  # else ask once that window is closed
+            self._ask_output(now)
+
+    def _ask_output(self, now):
+        box = QMessageBox(self)
+        box.setWindowTitle('Sound output changed')
+        box.setIcon(QMessageBox.Question)
+        box.setTextFormat(Qt.PlainText)
+        box.setText('Your computer now plays sound through %s.' % (now.name or 'another output'))
+        box.setInformativeText('Tempo still uses %s. Switch Tempo too?' % (self.player.device.name or 'the previous one'))
+        switch = box.addButton('Switch', QMessageBox.AcceptRole)
+        box.addButton('Keep', QMessageBox.RejectRole)
+        box.setDefaultButton(switch)
+        box.setModal(False)  # playing goes on, and so do Space and the other keys
+        box.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._output_box, self._output_asked = box, now.key
+
+        def answered(_):
+            if self._output_box is not box:
+                return
+            yes = box.clickedButton() is switch
+            self._close_output_box()
+            if yes:
+                self._switch_output()
+            else:
+                self._output_kept = now.key
+        box.finished.connect(answered)
+        box.show()
+
+    def _close_output_box(self):
+        box, self._output_box, self._output_asked = self._output_box, None, None
+        if box is not None:
+            box.close()
+            box.deleteLater()
+
+    def _switch_output(self, resume=True):
+        p = self.player
+        self._output_kept = None
+        opened = p.stream is not None
+        try:
+            p.switch_output(resume)
+        except Exception as e:
+            self.status('Could not switch the sound output: %s. Press play to try again.' % e)
+            return False
+        if opened and p.device and p.device.name:
+            self.status('Now playing through %s' % p.device.name)
+        return True
+
     def seek(self, t):
         self.player.seek(t)
         self.last_pos = t
@@ -2719,6 +2808,11 @@ class MainWindow(QMainWindow):
         self._tick_lyrics(pos)
         if self.sheet_win and self.sheet_win.isVisible():
             self.sheet_win.view.set_pos(pos)
+            if self.song and self.sheet_win.busy.isVisible() and time.monotonic() - self._sheet_read > 0.25:
+                self._sheet_read = time.monotonic()
+                at = self.analyzer.progress(self.song['id'])
+                if at:
+                    self.sheet_win.show_progress(*at)
         if p.counting_in():
             self.time_lbl.setText('Count-in…')
         else:
@@ -3334,6 +3428,7 @@ class MainWindow(QMainWindow):
             self.stem_proc.kill()
         if self.sheet_win:
             self.sheet_win.close()
+        self.output_watch.stop()
         self.player.close()
         super().closeEvent(e)
 

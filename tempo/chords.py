@@ -3,8 +3,11 @@
 The network is the one from "Large-Vocabulary Chord Transcription via Chord Structure Decomposition"
 (Jiang, Chen, Li & Xia, ISMIR 2019; MIT licence, see assets/chords-LICENSE.txt): a small
 convolutional network and a bidirectional LSTM that read a constant-Q spectrogram and say, for every
-moment, how likely each triad, bass note and extension is. The average of its five trained copies is
-turned into chords by a search that allows changes on beats only, most easily at the start of a bar.
+moment, how likely each triad, bass note and extension is. A second, smaller network gives its opinion
+on major and minor chords: a transformer from "A Bi-Directional Transformer for Musical Chord
+Recognition" (Park et al., ISMIR 2019; MIT licence, see assets/chords2-LICENSE.txt). They make
+different mistakes. Together they are turned into chords by a search that allows changes on beats only,
+most easily at the start of a bar.
 
 recognize() returns [[seconds, 'A:min7/b3' style label or 'N'], ...], one entry per chord change.
 """
@@ -12,11 +15,16 @@ import os
 
 import numpy as np
 
+from . import progress
+
 SR = 22050
 HOP = 512
 FMIN = 440.0 * 2 ** ((24 - 69) / 12.0)  # C1
 BINS, PER_OCT = 252, 36
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'chords.npz')
+WEIGHTS2 = os.path.join(os.path.dirname(WEIGHTS), 'chords2.npz')
+FPS2 = 10.8  # the second network: 108 frames for every 10 seconds
+SHARE2 = 0.67  # how much the second network counts
 ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
 
 # The chord types looked for: name, triad, bass (semitones above the root), 7th, 9th, 11th, 13th.
@@ -64,18 +72,18 @@ def tuning(mono):
     return float((np.argmax(hist) + 0.5) / 100 - 0.5)
 
 
-def cqt(mono, tune=0.0):
-    """Magnitudes, shape (frames, 252): 36 bins per octave from C1 (as librosa's hybrid_cqt)."""
-    frames = 1 + len(mono) // HOP
-    freqs = FMIN * 2.0 ** ((np.arange(BINS) + tune) / PER_OCT)
-    r = 2.0 ** (2.0 / PER_OCT)
+def cqt(mono, tune=0.0, n_bins=BINS, per_oct=PER_OCT, hop=HOP, hybrid=True):
+    """Magnitudes from C1 up, shape (frames, n_bins): as librosa's hybrid_cqt, or its cqt."""
+    frames = 1 + len(mono) // hop
+    freqs = FMIN * 2.0 ** ((np.arange(n_bins) + tune) / per_oct)
+    r = 2.0 ** (2.0 / per_oct)
     q = (r + 1) / (r - 1)
-    out = np.zeros((frames, BINS), dtype=np.float32)
+    out = np.zeros((frames, n_bins), dtype=np.float32)
     lengths = q * SR / freqs
-    single = 2.0 ** np.ceil(np.log2(lengths)) < 2 * HOP  # shorter than two hops: magnitudes are enough
-    y, rate, hop = np.asarray(mono, dtype=np.float32), float(SR), HOP
-    for octave in range(BINS // PER_OCT, 0, -1):
-        bins = np.arange((octave - 1) * PER_OCT, octave * PER_OCT)
+    single = hybrid & (2.0 ** np.ceil(np.log2(lengths)) < 2 * hop)  # shorter than two hops: magnitudes are enough
+    y, rate = np.asarray(mono, dtype=np.float32), float(SR)
+    for octave in range(n_bins // per_oct, 0, -1):
+        bins = np.arange((octave - 1) * per_oct, octave * per_oct)
         while not single[bins].any() and freqs[bins[-1]] <= rate / 5 and hop % 2 == 0:
             y, rate, hop = _halve(y), rate / 2, hop // 2
         for part, magnitudes in ((bins[single[bins]], True), (bins[~single[bins]], False)):
@@ -169,20 +177,25 @@ _HEADS = np.cumsum([73, 13, 4, 4, 3, 3])  # triads (none + 6 x 12), bass (none +
 def _network(X, w):
     c = lambda x, n, **k: _conv(x, w['conv%s.weight' % n], w['conv%s.bias' % n], **k)
     x = _pool(c(c(c(X[:, :, None], '1a'), '1b'), '1c'), 3)
+    progress.tick()
     x = _pool(c(c(c(x, '2a'), '2b'), '2c'), 3)
     x = _pool(c(c(x, '3a'), '3b'), 4)
+    progress.tick()
     x = c(c(x, '4a', pad_f=False), '4b', pad_f=False)
     x = x.transpose(0, 2, 1).reshape(len(x), -1)
     f = _lstm(x, w['lstm1.weight_ih_l0'], w['lstm1.weight_hh_l0'], w['lstm1.bias_ih_l0'] + w['lstm1.bias_hh_l0'])
     r = _lstm(x[::-1], w['lstm1.weight_ih_l0_reverse'], w['lstm1.weight_hh_l0_reverse'],
               w['lstm1.bias_ih_l0_reverse'] + w['lstm1.bias_hh_l0_reverse'])[::-1]
     y = np.hstack([f, r]) @ w['final_fc1.weight'].T + w['final_fc1.bias']
+    progress.tick()
     return np.hstack([_softmax(p) for p in np.split(y, _HEADS[:-1], axis=1)])
 
 
 def probabilities(mono, models=5):
     """mono: float32 at 22050 Hz -> (frames, 100): how likely each triad, bass note and extension is."""
+    progress.step('chords', 1 + 3 * models)
     X = cqt(mono, tuning(mono))
+    progress.tick()
     total = 0
     with np.load(WEIGHTS) as f:
         for i in range(models):
@@ -190,6 +203,59 @@ def probabilities(mono, models=5):
             w = {k[len(pre):]: f[k].astype(np.float32) for k in f.files if k.startswith(pre)}
             total = total + _network(X, w)
     return total / models
+
+
+# ---------------------------------------------------------------- the second network
+def _norm(x, gamma, beta):
+    x = x - x.mean(axis=-1, keepdims=True)
+    return gamma * x / (x.std(axis=-1, keepdims=True, ddof=1) + 1e-6) + beta
+
+
+def _transformer(X, w):
+    """X: (pieces, 108, 144) -> (pieces, 108, 25). Eight layers; each looks back in one half, ahead in the other."""
+    n, T, _ = X.shape
+    heads = lambda x: x.reshape(n, T, 4, 32).transpose(0, 2, 1, 3)
+    soft = lambda x: _softmax(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+    t = np.arange(T)[:, None] * 10000.0 ** (-np.arange(64) / 63.0)
+    x = X @ w['embedding_proj.weight'].T + np.hstack([np.sin(t), np.cos(t)]).astype(np.float32)
+    ahead = np.triu(np.full((T, T), -np.inf, dtype=np.float32), 1)
+    for layer in range(8):
+        both = []
+        for half, mask in (('f', ahead), ('b', ahead.T)):
+            g = lambda name: w['%d.%s.%s' % (layer, half, name)]
+            y = _norm(x, g('layer_norm_mha.gamma'), g('layer_norm_mha.beta'))
+            q, k, v = (heads(y @ g(name).T) for name in ('query', 'key', 'value'))
+            a = soft(q @ k.transpose(0, 1, 3, 2) / np.float32(32 ** 0.5) + mask) @ v
+            z = x + a.transpose(0, 2, 1, 3).reshape(n, T, 128) @ g('output').T
+            y = _norm(z, g('layer_norm_ffn.gamma'), g('layer_norm_ffn.beta'))
+            for c in ('conv0.', 'conv1.'):
+                p, W = np.pad(y, ((0, 0), (1, 1), (0, 0))), g(c + 'weight')
+                y = np.maximum(0, sum(p[:, d:d + T] @ W[:, :, d].T for d in range(3)) + g(c + 'bias'))
+            both.append(z + y)
+        x = np.concatenate(both, axis=2) @ w['%d.linear.weight' % layer].T + w['%d.linear.bias' % layer]
+    x = _norm(x, w['layer_norm.gamma'], w['layer_norm.beta'])
+    return soft(x @ w['out.weight'].T + w['out.bias'])
+
+
+def probabilities2(mono):
+    """mono: float32 at 22050 Hz -> (frames, 25), 10.8 a second: C, Cm, C#, C#m ... Bm, no chord."""
+    mono = np.asarray(mono, dtype=np.float32)
+    if len(mono) < 8192:
+        mono = np.pad(mono, (0, 8192 - len(mono)))
+    piece = 10 * SR
+    progress.step('chords2', 3)
+    X = np.vstack([cqt(mono[i:i + piece], 0.0, 144, 24, 2048, hybrid=False)
+                   for i in range(0, len(mono), piece) if i == 0 or len(mono) - i > 4096])
+    with np.load(WEIGHTS2) as f:
+        w = {k: f[k].astype(np.float32) for k in f.files}
+    X = (np.log(X + 1e-6) - w['mean']) / w['std']
+    n, out = len(X), 0
+    progress.tick()
+    for shift in (0, 54):  # twice, so that no moment is at the edge of its piece both times
+        p = np.pad(X, ((shift, 108 - (n + shift) % 108), (0, 0)))
+        out = out + _transformer(p.reshape(-1, 108, 144), w).reshape(len(p), 25)[shift:shift + n]
+        progress.tick()
+    return out / 2
 
 
 # ---------------------------------------------------------------- from probabilities to chords
@@ -204,15 +270,28 @@ def _vocabulary():
     return names, np.array(cols)
 
 
-def beat_scores(P, beats):
-    """Log-likelihood of every chord in every beat. beats: ascending times; the last one is the end."""
+def beat_scores(P, beats, P2=None):
+    """Log-likelihood of every chord in every beat. beats: ascending times; the last one is the end.
+    P, P2: the answers of the two networks; without P2 the first decides alone."""
     names, cols = _vocabulary()
     L = np.log(np.maximum(P, 1e-7))
     fr = np.clip(np.round(np.asarray(beats) * SR / HOP).astype(int), 0, len(P))
     cum = np.vstack([np.zeros(L.shape[1]), np.cumsum(L, axis=0, dtype=np.float64)])
     B = cum[fr[1:]] - cum[fr[:-1]]
     B = np.hstack([B, np.zeros((len(B), 1))])  # column -1: "either way"
-    return names, B[:, cols].sum(axis=2)
+    scores = B[:, cols].sum(axis=2)
+    if P2 is not None:
+        # it only knows major, minor and none: other chords count as the one with the same third
+        cols2 = [24] + [2 * root + (triad in (1, 4)) for _, triad, *_ in _TYPES for root in range(12)]
+        L = np.log(np.maximum(P2, 1e-5))
+        cum = np.vstack([np.zeros(L.shape[1]), np.cumsum(L, axis=0, dtype=np.float64)])
+        at = np.clip(np.asarray(beats) * FPS2, 0, len(P2))
+        i = at.astype(int)
+        part = (at - i)[:, None]
+        cum = cum[i] * (1 - part) + cum[np.minimum(i + 1, len(P2))] * part
+        scores2 = (cum[1:] - cum[:-1])[:, cols2] * (SR / HOP / FPS2)  # as many frames as the first
+        scores = (1 - SHARE2) * scores + SHARE2 * scores2
+    return names, scores
 
 
 def decode(scores, penalties):
