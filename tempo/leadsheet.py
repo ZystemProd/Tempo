@@ -1,7 +1,7 @@
 """Lead sheet: the bars of every section with their chords.
 
-* analyse() runs in the background process. It recognises the chords (chords.py), decides between
-  3 and 4 beats per bar from where the chords change, and finds sections as stretches of bars whose
+* analyse() runs in the background process. It recognises the chords (chords.py), finds the beats and
+  bar lines (beats.py), and finds sections as stretches of bars whose
   chords and sound come back. The result is stored with the song's analysis under 'sheet'.
 * build() turns that, the section markers and the user's own changes into bars, sections and rows.
 
@@ -14,9 +14,10 @@ import re
 
 import numpy as np
 
+from . import beats as beats_mod
 from . import chords as chords_mod
 
-VERSION = 1
+VERSION = 2
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -75,20 +76,16 @@ def _length_cost(n):
     return 0.45 if n % 2 == 0 else 0.75
 
 
-def _meter(change, low, period):
-    """(beats per bar, first beat) from how much harmony and bass change at every beat. In a slow song
-    the beat tracker often counts twice as fast; its bars are 8 of those beats long."""
-    def score(m):
-        s = [change[p::m].mean() + 0.3 * low[p::m].mean() for p in range(m)]
-        p = int(np.argmax(s))
-        rest = (sum(s) - s[p]) / (m - 1)
-        return s[p] - rest, p
-    s4, p4 = score(4)
-    s3, p3 = score(3)
-    if s3 > 1.3 * s4:
-        return 3, p3
-    s8, p8 = score(8)
-    return (8, p8) if period < 60 / 125.0 and s8 > 1.25 * s4 else (4, p4)
+def _chord_changes(P):
+    """How much harmony and bass change at every frame of the beat network, 0 on average."""
+    cum = np.vstack([np.zeros(86), np.cumsum(P[:, :86], axis=0, dtype=np.float64)])
+    n = len(P)
+    t = np.arange(int(n * chords_mod.HOP / chords_mod.SR * beats_mod.FPS) + 1) / float(beats_mod.FPS)
+    at = lambda s: np.clip(np.round((t + s) * chords_mod.SR / chords_mod.HOP).astype(int), 0, n)
+    mean = lambda a, b: (cum[b] - cum[a]) / np.maximum(b - a, 1)[:, None]
+    old, new = mean(at(-0.55), at(-0.05)), mean(at(0.05), at(0.55))
+    c = np.maximum(0, 2 - np.sqrt(np.maximum(old * new, 0)).sum(axis=1)) / 2
+    return c - c.mean()
 
 
 def _unit(X):
@@ -131,7 +128,7 @@ def _find_sections(harmony, sound):
     prev = np.zeros(n + 1, dtype=int)
     for j in range(1, n + 1):
         for i in range(max(0, j - 32), j):
-            s = best[i] + (cut[i] if i else 0.0) - 0.55 - 0.8 * _length_cost(j - i) - 0.03 * max(0, j - i - 16)
+            s = best[i] + (cut[i] if i else 0.0) - 0.55 - 0.8 * _length_cost(j - i) - 0.06 * max(0, j - i - 16)
             if s > best[j]:
                 best[j], prev[j] = s, i
     starts = []
@@ -168,46 +165,52 @@ def _find_sections(harmony, sound):
     return starts, labels, cut / (cut.max() + 1e-9)
 
 
-def analyse(mono, res):
-    """mono: float32 at 22050 Hz, res: the result of analysis.analyze_audio(). Returns the data for
-    the lead sheet, including 'segments' (sections named A, B, C...)."""
+def analyse(mono, P=None, act=None, band=None):
+    """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
+    named A, B, C...). band: the same song without drums and vocals, if
+    there is one. P, act: the output of the two networks, when it is already known."""
     from . import analysis
     mono = np.asarray(mono, dtype=np.float32)
     duration = len(mono) / chords_mod.SR
-    beats = all_beats(res.get('beats') or [], duration)
-    if len(beats) < 8:
+    if P is None:
+        P = chords_mod.probabilities(mono)
+        if band is not None and abs(len(band) - len(mono)) < chords_mod.SR:  # drums and vocals hide chords
+            Q = chords_mod.probabilities(np.asarray(band, dtype=np.float32))
+            n = min(len(P), len(Q))
+            P[:n] = (P[:n] + Q[:n]) / 2
+    if act is None:
+        act = beats_mod.activations(mono)
+    change = _chord_changes(P)[:len(act)]
+    found, meter, first = beats_mod.track(act, 8.0 * np.pad(change, (0, len(act) - len(change))))
+    if len(found) < 8 or not len(first):
         raise ValueError('no steady beat found in this song')
-    P = chords_mod.probabilities(mono)
+    beats = all_beats(found, duration)
+    first = first + int(np.argmin(np.abs(beats - found[0])))
+    bar1 = float(beats[first[0]])
+    lines = [round(float(beats[b]), 3) for a, b in zip(first[:-1], first[1:]) if b - a != meter]
+    starts = bar_starts(beats, meter, bar1, 0, lines)
     edges = np.r_[beats, duration]
-    fr = np.clip((edges * chords_mod.SR / chords_mod.HOP).round().astype(int), 0, len(P))
     mean = lambda X, a, b: X[a:max(a + 1, b)].mean(axis=0)
-    B = np.array([mean(P[:, :86], a, b) for a, b in zip(fr[:-1], fr[1:])])  # triads and bass per beat
-    before = np.vstack([B[:1], B[:-1]])
-    root = np.sqrt(np.maximum(B, 0) * np.maximum(before, 0)).sum(axis=1)
-    change = np.maximum(0, 2 - root) / 2
-    S = analysis._spectrogram(mono)
-    bass = analysis._bass_onsets(S)
-    fs = np.clip((beats * analysis.FPS).round().astype(int), 0, len(S) - 1)
-    low = np.array([bass[max(0, f - 3):f + 3].max() for f in fs])
-    low = low / (low.mean() + 1e-9) * change.mean()
-    meter, first = _meter(change, low, float(np.median(np.diff(beats))))
-    pos = (np.arange(len(beats)) - first) % meter
-    pen = np.where(pos == 0, 15.0, np.where((meter % 4 == 0) & (pos == meter // 2), 45.0, 100.0))
+    pen = np.full(len(beats), 60.0)
+    if meter % 2 == 0:  # the middle of the bar
+        pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
+    pen[starts] = 9.0
     names, scores = chords_mod.beat_scores(P, edges)
     path = chords_mod.decode(scores, pen)
-    found = [[round(float(beats[i]), 3), names[c]] for i, c in enumerate(path) if i == 0 or c != path[i - 1]]
+    chords = [[round(float(beats[i]), 3), names[c]] for i, c in enumerate(path) if i == 0 or c != path[i - 1]]
     # silence at the start and end is not part of the song
     rms = np.array([np.sqrt(np.mean(mono[int(a * chords_mod.SR):max(int(b * chords_mod.SR), int(a * chords_mod.SR) + 1)] ** 2))
                     for a, b in zip(edges[:-1], edges[1:])])
     loud = np.flatnonzero(rms > 0.03 * np.median(rms))
     start = float(edges[loud[0]]) if len(loud) else 0.0
     end = float(edges[loud[-1] + 1]) if len(loud) else duration
-    out = {'version': VERSION, 'meter': meter, 'bar1': round(float(beats[first]), 3), 'chords': found,
+    out = {'version': VERSION, 'meter': meter, 'bar1': round(bar1, 3), 'lines': lines,
+           'beats': [round(float(t), 3) for t in beats], 'chords': chords,
            'start': round(start, 3), 'end': round(end, 3)}
     # sections
-    M = S @ analysis._mel_bands()
+    M = analysis._spectrogram(mono) @ analysis._mel_bands()
     T = np.log1p(1000.0 * M / (M.max() + 1e-9))
-    bars = [i for i in bar_starts(beats, meter, beats[first]) if start - 1e-3 <= beats[i] < end - 1e-3]
+    bars = [i for i in starts if start - 1e-3 <= beats[i] < end - 1e-3]
     if len(bars) >= 2:
         be = np.r_[beats[bars], end]
         har, snd = [], []
@@ -254,7 +257,7 @@ def note_names(key, semis=0):
     major = (tonic + 3) % 12 if minor else tonic
     if major in (0, 7):  # C, G: F# and C#, but Eb, Ab and Bb
         return _MIXED
-    if major in (5, 10, 3, 8, 1):  # F, Bb, Eb, Ab, Db
+    if major in (5, 10, 3, 8, 1, 6):  # F, Bb, Eb, Ab, Db, Gb
         return _FLAT
     return _SHARP
 
@@ -354,13 +357,18 @@ def bars_per_row(lengths):
     return n if fit[n] > fit[4] + 0.3 else 4
 
 
-def build(sheet, beats, sections, source, mine, duration):
+def build(sheet, sections, source, mine, duration):
     """-> {'meter', 'per_row', 'bars': [...], 'sections': [...]}.
     A bar: {'t', 'end', 'beats', 'chords': [(beat, label), ...], 'edited'}; a section: {'name', 'a', 'b',
     'marker'} with its bars a..b-1 and the index of the marker it comes from (None: before the first)."""
-    beats = all_beats(beats, duration)
+    beats = np.array(sheet['beats'])
     meter = mine.get('meter') if mine.get('meter') in METERS else sheet['meter']
-    starts = bar_starts(beats, meter, sheet['bar1'], mine.get('shift') or 0, mine.get('bar_lines') or ())
+    shift = mine.get('shift') or 0
+    lines = []
+    if meter == sheet['meter']:  # bars that are shorter than the others
+        at = [int(np.argmin(np.abs(beats - t))) + shift for t in sheet.get('lines') or ()]
+        lines = [float(beats[i]) for i in at if 0 <= i < len(beats)]
+    starts = bar_starts(beats, meter, sheet['bar1'], shift, lines + list(mine.get('bar_lines') or ()))
     edges = np.r_[beats, max(duration, beats[-1] + 0.1)] if len(beats) else beats
     ch = sheet['chords']
     ct = np.array([c[0] for c in ch]) - 0.02

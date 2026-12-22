@@ -10,7 +10,7 @@ import os
 
 import numpy as np
 
-from .audio import decode
+from .audio import decode, find_stem
 
 VERSION = 2  # 2: bass check against clicking on the off-beat (sections are added on request)
 SR = 22050
@@ -344,16 +344,27 @@ def analyze_audio(mono, sr=SR, sections=False):
     return res
 
 
+def _band(folder):
+    """The separated instruments that play the chords, mixed, or None when the song is not split."""
+    files = [find_stem(folder, n) for n in ('bass', 'other', 'guitar', 'piano')] if folder else []
+    parts = [decode(f, SR).mean(axis=1) for f in files if f]
+    if len(parts) < 2:
+        return None
+    n = min(len(p) for p in parts)
+    return sum(p[:n] for p in parts)
+
+
 def analyze(path, sections=False):
     """With TEMPO_LEADSHEET set in the environment (by app.Analyzer), the result also has 'sheet':
-    the chords, bars and sections for the lead sheet. (An environment variable, so that run_tempo.py,
+    the chords, bars and sections for the lead sheet. TEMPO_STEMS is the folder with the song's separated
+    instruments, if it has any: they make the chords clearer. (Environment variables, so that run_tempo.py,
     which is built into the stand-alone app, can stay as it is and the quick code update keeps working.)"""
     mono = decode(path, SR).mean(axis=1)
     res = analyze_audio(mono, sections=sections)
     if os.environ.get('TEMPO_LEADSHEET'):
         from . import leadsheet
         try:
-            res['sheet'] = leadsheet.analyse(mono, res)
+            res['sheet'] = leadsheet.analyse(mono, band=_band(os.environ.get('TEMPO_STEMS')))
             res['segments'] = res['sheet'].pop('segments', None) or res.get('segments') or []
         except Exception as e:
             res['sheet_error'] = str(e) or type(e).__name__

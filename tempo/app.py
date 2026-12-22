@@ -916,14 +916,14 @@ class Analyzer:
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def add(self, sid, path, urgent=False, sections=False, sheet=False):
+    def add(self, sid, path, urgent=False, sections=False, sheet=False, stems=''):
         with self.cv:
             sections = 'sheet' if sheet else sections
             key = (sid, sections)
             if key in self.pending and not urgent:
                 return
             self.seq += 1
-            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections))
+            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections, stems))
             self.pending.add(key)
             self.cv.notify()
 
@@ -938,14 +938,16 @@ class Analyzer:
             with self.cv:
                 while not self.q:
                     self.cv.wait()
-                _, _, sid, path, sections = heapq.heappop(self.q)
+                _, _, sid, path, sections, stems = heapq.heappop(self.q)
                 if (sid, sections) not in self.pending:
                     continue
                 self.pending.discard((sid, sections))
             out = os.path.join(tempfile.gettempdir(), 'tempo-analysis-%d-%d.json' % (os.getpid(), sid))
             try:
                 args = ['--analyze', path, out] + (['sections'] if sections else [])
-                env = dict(os.environ, TEMPO_LEADSHEET='1') if sections == 'sheet' else None  # see analysis.analyze
+                env = None
+                if sections == 'sheet':  # see analysis.analyze
+                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems)
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
                 subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2059,11 +2061,11 @@ class MainWindow(QMainWindow):
                            'You can keep playing.')
             if s['id'] not in self._sheet_busy:
                 self._sheet_busy.add(s['id'])
-                self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True)
+                self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True,
+                                  stems=self._stem_dir(s['id']) if stem_names(s) else '')
             return
         mine = leadsheet.stored(s)
-        beats, _ = analysis.beats_for(a, s.get('bpm'))
-        self.sheet = leadsheet.build(data, beats, self._sections(), self.wave.sec_source, mine, self.player.duration)
+        self.sheet = leadsheet.build(data, self._sections(), self.wave.sec_source, mine, self.player.duration)
         if not self.sheet['bars']:
             w.show_message('No bars found in this song.')
             return
