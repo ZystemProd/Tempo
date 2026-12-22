@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from . import __version__, addons, analysis, audio, leadsheet, lyrics, updater
+from . import __version__, addons, analysis, audio, leadsheet, lyrics, progress, updater
 from . import sections as sections_mod
 from .leadsheet_view import LeadSheetWindow
 from .sync import SyncFolder, resolve_root
@@ -913,6 +913,7 @@ class Analyzer:
         self.q = []
         self.pending = set()
         self.seq = 0
+        self.now = (None, '')  # the song whose lead sheet is being made, and its progress file
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -926,6 +927,11 @@ class Analyzer:
             heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections, stems))
             self.pending.add(key)
             self.cv.notify()
+
+    def progress(self, sid):
+        """How far the lead sheet of this song is: (0..1, what is going on), or None while it waits."""
+        now, path = self.now
+        return progress.read(path) if now == sid else None
 
     @staticmethod
     def _command(args):
@@ -947,7 +953,8 @@ class Analyzer:
                 args = ['--analyze', path, out] + (['sections'] if sections else [])
                 env = None
                 if sections == 'sheet':  # see analysis.analyze
-                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems)
+                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems, TEMPO_PROGRESS=out + '.progress')
+                    self.now = (sid, out + '.progress')
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
                 subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -959,10 +966,12 @@ class Analyzer:
             except Exception as e:
                 self.bus.analyzed.emit(sid, None, str(e) or type(e).__name__)
             finally:
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
+                self.now = (None, '')
+                for f in (out, out + '.progress', out + '.progress.tmp'):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
             time.sleep(0.3)
 
 
@@ -1018,6 +1027,7 @@ class MainWindow(QMainWindow):
         self.sheet = None
         self._sheet_busy = set()
         self._sheet_error = {}
+        self._sheet_read = 0.0  # when the progress was last looked at
         self._refresh_later = QTimer(self, singleShot=True, interval=600, timeout=self.refresh)
         self.player = Player()
         self.song = None
@@ -2057,8 +2067,7 @@ class MainWindow(QMainWindow):
             if self._sheet_error.get(s['id']):
                 w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
                 return
-            w.show_message('Listening to the chords and sections…\nThis takes a minute or so the first time. '
-                           'You can keep playing.')
+            w.show_progress(*(self.analyzer.progress(s['id']) or (0.0, 'Starting…')))
             if s['id'] not in self._sheet_busy:
                 self._sheet_busy.add(s['id'])
                 self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True,
@@ -2719,6 +2728,11 @@ class MainWindow(QMainWindow):
         self._tick_lyrics(pos)
         if self.sheet_win and self.sheet_win.isVisible():
             self.sheet_win.view.set_pos(pos)
+            if self.song and self.sheet_win.busy.isVisible() and time.monotonic() - self._sheet_read > 0.25:
+                self._sheet_read = time.monotonic()
+                at = self.analyzer.progress(self.song['id'])
+                if at:
+                    self.sheet_win.show_progress(*at)
         if p.counting_in():
             self.time_lbl.setText('Count-in…')
         else:

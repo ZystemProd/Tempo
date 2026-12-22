@@ -12,6 +12,8 @@ import os
 
 import numpy as np
 
+from . import progress
+
 SR = 22050
 HOP = 512
 FMIN = 440.0 * 2 ** ((24 - 69) / 12.0)  # C1
@@ -169,20 +171,25 @@ _HEADS = np.cumsum([73, 13, 4, 4, 3, 3])  # triads (none + 6 x 12), bass (none +
 def _network(X, w):
     c = lambda x, n, **k: _conv(x, w['conv%s.weight' % n], w['conv%s.bias' % n], **k)
     x = _pool(c(c(c(X[:, :, None], '1a'), '1b'), '1c'), 3)
+    progress.tick()
     x = _pool(c(c(c(x, '2a'), '2b'), '2c'), 3)
     x = _pool(c(c(x, '3a'), '3b'), 4)
+    progress.tick()
     x = c(c(x, '4a', pad_f=False), '4b', pad_f=False)
     x = x.transpose(0, 2, 1).reshape(len(x), -1)
     f = _lstm(x, w['lstm1.weight_ih_l0'], w['lstm1.weight_hh_l0'], w['lstm1.bias_ih_l0'] + w['lstm1.bias_hh_l0'])
     r = _lstm(x[::-1], w['lstm1.weight_ih_l0_reverse'], w['lstm1.weight_hh_l0_reverse'],
               w['lstm1.bias_ih_l0_reverse'] + w['lstm1.bias_hh_l0_reverse'])[::-1]
     y = np.hstack([f, r]) @ w['final_fc1.weight'].T + w['final_fc1.bias']
+    progress.tick()
     return np.hstack([_softmax(p) for p in np.split(y, _HEADS[:-1], axis=1)])
 
 
 def probabilities(mono, models=5):
     """mono: float32 at 22050 Hz -> (frames, 100): how likely each triad, bass note and extension is."""
+    progress.step('chords', 1 + 3 * models)
     X = cqt(mono, tuning(mono))
+    progress.tick()
     total = 0
     with np.load(WEIGHTS) as f:
         for i in range(models):

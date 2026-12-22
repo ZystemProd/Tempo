@@ -10,6 +10,7 @@ import os
 
 import numpy as np
 
+from . import progress
 from .audio import decode, find_stem
 
 VERSION = 2  # 2: bass check against clicking on the off-beat (sections are added on request)
@@ -359,12 +360,19 @@ def analyze(path, sections=False):
     the chords, bars and sections for the lead sheet. TEMPO_STEMS is the folder with the song's separated
     instruments, if it has any: they make the chords clearer. (Environment variables, so that run_tempo.py,
     which is built into the stand-alone app, can stay as it is and the quick code update keeps working.)"""
+    sheet = os.environ.get('TEMPO_LEADSHEET')
+    band = _band(os.environ.get('TEMPO_STEMS')) if sheet else None
+    if sheet:  # TEMPO_PROGRESS: the file that tells the window how far this is
+        chords = ['chords'] * (1 if band is None else 2)
+        progress.start(os.environ.get('TEMPO_PROGRESS'), ['open'] + chords + ['beats', 'bars', 'sections'])
+        progress.step('open', 2)
     mono = decode(path, SR).mean(axis=1)
+    progress.tick()
     res = analyze_audio(mono, sections=sections)
-    if os.environ.get('TEMPO_LEADSHEET'):
+    if sheet:
         from . import leadsheet
         try:
-            res['sheet'] = leadsheet.analyse(mono, band=_band(os.environ.get('TEMPO_STEMS')))
+            res['sheet'] = leadsheet.analyse(mono, band=band)
             res['segments'] = res['sheet'].pop('segments', None) or res.get('segments') or []
         except Exception as e:
             res['sheet_error'] = str(e) or type(e).__name__
