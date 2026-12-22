@@ -73,6 +73,9 @@ Player (double-click a song)
     Page Up / Page Down jump to the previous / next section.
   - Loop: Set A / Set B, or drag across the waveform.
   - Each song opens at 100% speed, original pitch and no loop.
+  - Change the sound output on your computer (headphones, speakers, Bluetooth)
+    and Tempo asks if it should switch too. If the output it was using is
+    disconnected, it pauses and moves to the new one by itself.
   - "Lead sheet" opens a window with the bars and chords of every section,
     following the music. The first time it listens to the song for about a
     minute. Click a bar to play from it, double-click to change its chords,
