@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from . import progress
+
 SR = 22050
 HOP = 441
 FPS = 50
@@ -106,11 +108,13 @@ def _network(S, w):
     for i in range(3):
         x = _block(x.swapaxes(0, 1), w, '%df' % i).swapaxes(0, 1)
         x = _conv(_block(x, w, '%dt' % i), w, '%dc' % i)
+        progress.tick()
     F, T, C = x.shape
     x = x.transpose(1, 2, 0).reshape(T, C * F) @ w['lin.w'].T + w['lin.b']
     x = x[None]
     for i in range(6):
         x = _block(x, w, 'm%d' % i)
+    progress.tick()
     y = _norm(x[0], w['norm']) @ w['head.w'].T + w['head.b']
     return np.c_[y[:, 0] + y[:, 1], y[:, 1]]
 
@@ -124,6 +128,7 @@ def activations(mono):
     starts = list(range(-edge, n - edge, size - 2 * edge))
     if n > size - 2 * edge:
         starts[-1] = n - (size - edge)
+    progress.step('beats', 4 * len(starts))
     ends = [min(a + size, n + edge) for a in starts]
     part = lambda a, b: _network(np.pad(S[max(a, 0):min(b, n)], ((max(0, -a), max(0, b - n)), (0, 0))), w)
     out = np.empty((n, 2), dtype=np.float32)
@@ -209,11 +214,14 @@ def track(act, change=None):
     ranges = [np.arange(round(60 * FPS / (1.4 * slow)), round(60 * FPS / slow) + 1)
               for slow in (50, 60, 72, 86, 103, 124, 148, 170)]
     even = np.zeros(len(act))
+    progress.step('bars', 10)
     ranges.sort(key=lambda tau: -follow(act[:, 0], even, 1, tau)[0])
+    progress.tick()
     found = []
     for tau in ranges[:3]:
         for meter in (4, 3, 6):
             score, frames, place = follow(act[:, 0], down, meter, tau)
             found.append((score, frames, place, meter))
+            progress.tick()
     score, frames, place, meter = max(found, key=lambda x: x[0])
     return frames / float(FPS), meter, np.flatnonzero(place == 0)

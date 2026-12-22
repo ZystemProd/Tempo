@@ -16,6 +16,7 @@ import numpy as np
 
 from . import beats as beats_mod
 from . import chords as chords_mod
+from . import progress
 
 VERSION = 3
 METERS = (2, 3, 4, 5, 6, 7, 8)
@@ -287,7 +288,7 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
     out = {'version': VERSION, 'meter': meter, 'bar1': round(bar1, 3), 'lines': lines,
            'beats': [round(float(t), 3) for t in beats], 'chords': chords,
            'start': round(start, 3), 'end': round(end, 3)}
-    # sections
+    progress.step('sections')
     M = analysis._spectrogram(mono) @ analysis._mel_bands()
     T = np.log1p(1000.0 * M / (M.max() + 1e-9))
     bars = [i for i in starts if start - 1e-3 <= beats[i] < end - 1e-3]

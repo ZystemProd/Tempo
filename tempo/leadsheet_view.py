@@ -3,8 +3,8 @@ import re
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen, QShortcut
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 from . import leadsheet
 from . import sections as sections_mod
@@ -246,6 +246,20 @@ class LeadSheetWindow(QWidget):
         self.message.setAlignment(Qt.AlignCenter)
         self.message.setWordWrap(True)
         v.addWidget(self.message, 1)
+        self.busy = QWidget()
+        b = QVBoxLayout(self.busy)
+        b.setSpacing(10)
+        self.busy_text = QLabel('')
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setFixedWidth(360)
+        self.busy_bar.setRange(0, 1000)
+        self.busy_bar.setFormat('%p%')
+        note = QLabel('This takes a minute or so the first time. You can keep playing.', objectName='soft')
+        b.addStretch(1)
+        for x in (self.busy_text, self.busy_bar, note):
+            b.addWidget(x, 0, Qt.AlignCenter)
+        b.addStretch(1)
+        v.addWidget(self.busy, 1)
         self.view = SheetView()
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -273,16 +287,27 @@ class LeadSheetWindow(QWidget):
 
     def show_message(self, text):
         self.message.setText(text)
-        self.message.setVisible(True)
-        for w in (self.scroll, self.tools, self.hint):
-            w.setVisible(False)
+        self._show(self.message)
         self.view.set_sheet(None, self.view.names, 0)
+
+    def show_progress(self, done, text):
+        """While the lead sheet is being made. done: 0..1."""
+        self.busy_text.setText(text)
+        self.busy_bar.setValue(int(1000 * min(1.0, max(0.0, done))))
+        if self.busy.isHidden():
+            self._show(self.busy)
+            self.view.set_sheet(None, self.view.names, 0)
+
+    def _show(self, what):
+        """Show the message, the progress bar or the sheet."""
+        self.message.setVisible(what is self.message)
+        self.busy.setVisible(what is self.busy)
+        for w in (self.scroll, self.tools, self.hint):
+            w.setVisible(what is self.scroll)
 
     def show_sheet(self, sheet, auto_meter, mine, names, semis):
         keep = self.scroll.verticalScrollBar().value()
-        self.message.setVisible(False)
-        for w in (self.scroll, self.tools, self.hint):
-            w.setVisible(True)
+        self._show(self.scroll)
         for box, values, auto, chosen in ((self.meter, leadsheet.METERS, auto_meter, mine.get('meter')),
                                           (self.per_row, (2, 3, 4, 5, 6, 8), sheet['auto_per_row'], mine.get('per_row'))):
             box.clear()
