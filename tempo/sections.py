@@ -4,7 +4,8 @@
   come back is the chorus, a short repeated block just before each chorus is the pre-chorus,
   new blocks are verses, a new block late in the song is the bridge; long stretches without
   singing become Intro / Instrumental / Outro.
-* Audio-based sections ('A', 'B', ...) come from analysis.py (for songs without timed lyrics).
+* Audio-based sections come from parts.py by way of leadsheet.py ('Verse 1', 'Chorus', ...), or as 'A', 'B', ...
+  from analysis.py when only the sections were asked for (for songs without timed lyrics).
 * Sections the user edited are stored per song and take precedence.
 """
 import json
@@ -112,7 +113,7 @@ def from_lyrics(lines, duration):
 
 
 def from_segments(segments):
-    """Audio-based segments from analysis: [{'t', 'label'}] -> markers named 'A', 'B', ..."""
+    """Audio-based segments from analysis: [{'t', 'label'}] -> markers"""
     return [{'t': float(s['t']), 'name': s['label']} for s in segments or []]
 
 
