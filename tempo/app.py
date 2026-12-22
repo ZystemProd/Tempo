@@ -26,8 +26,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from . import __version__, addons, analysis, audio, lyrics, updater
+from . import __version__, addons, analysis, audio, leadsheet, lyrics, updater
 from . import sections as sections_mod
+from .leadsheet_view import LeadSheetWindow
 from .sync import SyncFolder, resolve_root
 from .library import Library
 from .player import Player, render_offline
@@ -905,7 +906,7 @@ class InfoDialog(QDialog):
 class Analyzer:
     """Finds BPM, beats and key one song at a time, each in its own low-priority process so the
     window and the audio stay smooth. The song you open goes to the front of the queue;
-    sections from the audio are only found when asked for."""
+    sections from the audio and the lead sheet are only made when asked for."""
 
     def __init__(self, bus):
         self.bus = bus
@@ -915,8 +916,9 @@ class Analyzer:
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def add(self, sid, path, urgent=False, sections=False):
+    def add(self, sid, path, urgent=False, sections=False, sheet=False):
         with self.cv:
+            sections = 'sheet' if sheet else sections
             key = (sid, sections)
             if key in self.pending and not urgent:
                 return
@@ -943,8 +945,9 @@ class Analyzer:
             out = os.path.join(tempfile.gettempdir(), 'tempo-analysis-%d-%d.json' % (os.getpid(), sid))
             try:
                 args = ['--analyze', path, out] + (['sections'] if sections else [])
+                env = dict(os.environ, TEMPO_LEADSHEET='1') if sections == 'sheet' else None  # see analysis.analyze
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
-                subprocess.run(self._command(args), timeout=600, creationflags=flags,
+                subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 with open(out, encoding='utf-8') as f:
                     res = json.load(f)
@@ -1009,6 +1012,10 @@ class MainWindow(QMainWindow):
         self.bus.joined.connect(self._on_joined)
         self.bus.join_progress.connect(self._on_join_progress)
         self.analyzer = Analyzer(self.bus)
+        self.sheet_win = None
+        self.sheet = None
+        self._sheet_busy = set()
+        self._sheet_error = {}
         self._refresh_later = QTimer(self, singleShot=True, interval=600, timeout=self.refresh)
         self.player = Player()
         self.song = None
@@ -1278,7 +1285,10 @@ class MainWindow(QMainWindow):
         tr.addWidget(self.vol)
         self.export_btn = QPushButton('Export…', clicked=self.export)
         self.export_btn.setToolTip('Export the song as an audio file with your speed, pitch and instrument mix')
+        self.sheet_btn = QPushButton('Lead sheet', clicked=self.open_lead_sheet)
+        self.sheet_btn.setToolTip('The bars and chords of every section, following the music')
         tr.addSpacing(10)
+        tr.addWidget(self.sheet_btn)
         tr.addWidget(self.export_btn)
         v.addLayout(tr)
 
@@ -1889,6 +1899,7 @@ class MainWindow(QMainWindow):
         s = self.song
         if not s:
             self.wave.set_sections([], '')
+            self._refresh_sheet()
             return
         if self.wave.finding and getattr(self, '_finding_sid', None) != s['id']:
             self.wave.set_finding(False)
@@ -1898,6 +1909,7 @@ class MainWindow(QMainWindow):
             s, self.ly_lines if mine else None, self.ly_synced if mine else False,
             self.ly_offset if mine else 0.0, self._analysis_of(s), self.player.duration)
         self.wave.set_sections(items, src)
+        self._refresh_sheet()
 
     def _save_sections(self, items):
         if not self.song:
@@ -2000,6 +2012,231 @@ class MainWindow(QMainWindow):
             prev = [t for t in starts if t < pos - 1.5]
             self.seek(prev[-1] if prev else 0.0)
 
+    # ---------- lead sheet ----------
+    def open_lead_sheet(self):
+        if not self.song:
+            return
+        if not self.sheet_win:
+            w = self.sheet_win = LeadSheetWindow(self)
+            w.play_btn.clicked.connect(self.toggle)
+            w.setting.connect(self._sheet_setting)
+            w.view.bar_clicked.connect(self._sheet_play)
+            w.view.bar_edit.connect(self._sheet_edit)
+            w.view.bar_menu.connect(self._sheet_menu)
+            for key, fn in ((Qt.Key_Space, self.toggle), (Qt.Key_Left, lambda: self.seek_rel(-5)),
+                            (Qt.Key_Right, lambda: self.seek_rel(5)), (Qt.Key_L, self.toggle_loop),
+                            (Qt.Key_BracketLeft, lambda: self.nudge_speed(-5)),
+                            (Qt.Key_BracketRight, lambda: self.nudge_speed(5))):
+                QShortcut(QKeySequence(key), w, activated=fn)
+            g = self.settings.value('sheet_geometry')
+            if g:
+                w.restoreGeometry(g)
+            w.closed.connect(lambda: self.settings.setValue('sheet_geometry', w.saveGeometry()))
+        self._sheet_error.pop(self.song['id'], None)  # try again after a failure
+        self.sheet_win.show()
+        self.sheet_win.raise_()
+        self.sheet_win.activateWindow()
+        self._refresh_sheet()
+
+    def _refresh_sheet(self):
+        """Fill the lead sheet window for the open song; find the chords first if that hasn't been done."""
+        w = self.sheet_win
+        if not w or not w.isVisible():
+            return
+        s = self.song
+        self.sheet = None
+        self._update_sheet_bar()
+        if not s:
+            w.show_message('Open a song to see its lead sheet.')
+            return
+        a = self._analysis_of(s) or {}
+        data = a.get('sheet') or {}
+        if data.get('version') != leadsheet.VERSION:
+            if self._sheet_error.get(s['id']):
+                w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
+                return
+            w.show_message('Listening to the chords and sections…\nThis takes a minute or so the first time. '
+                           'You can keep playing.')
+            if s['id'] not in self._sheet_busy:
+                self._sheet_busy.add(s['id'])
+                self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True)
+            return
+        mine = leadsheet.stored(s)
+        beats, _ = analysis.beats_for(a, s.get('bpm'))
+        self.sheet = leadsheet.build(data, beats, self._sections(), self.wave.sec_source, mine, self.player.duration)
+        if not self.sheet['bars']:
+            w.show_message('No bars found in this song.')
+            return
+        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole)
+        w.view.set_pos(self.player.position())
+
+    def _update_sheet_bar(self):
+        w = self.sheet_win
+        if not w or not w.isVisible():
+            return
+        s, p = self.song, self.player
+        w.play_btn.setText('Pause' if p.playing else 'Play')
+        w.play_btn.setEnabled(s is not None)
+        w.title.setText((s['title'] or 'Untitled') if s else '')
+        bits = []
+        if s:
+            key = s['key'] or ''
+            if key and self.whole:
+                m = key.split(' ', 1)
+                names = leadsheet.note_names(key, self.whole)
+                key = ' '.join([leadsheet.display(m[0], names, self.whole)] + m[1:])
+            bits = [s['artist'], key, '%g BPM' % round(s['bpm'] * p.speed, 1) if s['bpm'] else '',
+                    'pitch %+d' % self.whole if self.whole else '']
+        w.sub.setText('  ·  '.join(b for b in bits if b))
+        if self.sheet and w.view.sheet is self.sheet and w.view.semis != self.whole:
+            w.view.names = leadsheet.note_names(s['key'], self.whole)
+            w.view.semis = self.whole
+            w.view.update()
+
+    def _save_sheet(self, **changes):
+        d = dict(leadsheet.stored(self.song), **changes)
+        d = {k: v for k, v in d.items() if v}
+        self.lib.update(self.song['id'], leadsheet=json.dumps(d) if d else '')
+        self.song = self.lib.get(self.song['id'])
+        self._refresh_sheet()
+
+    def _sheet_setting(self, name, value):
+        if not self.song or not self.sheet:
+            return
+        if name == 'shift':
+            value = ((leadsheet.stored(self.song).get('shift') or 0) + value) % self.sheet['meter']
+        self._save_sheet(**{name: value})
+
+    def _sheet_play(self, i):
+        if self.sheet and i < len(self.sheet['bars']):
+            self.seek(self.sheet['bars'][i]['t'])
+            if not self.player.playing:
+                self.toggle()
+
+    def _sheet_section(self, i):
+        return next(k for k, s in enumerate(self.sheet['sections']) if s['a'] <= i < s['b'])
+
+    def _sheet_same_bars(self, i):
+        """This bar and the bars at the same place in the other sections with this name and length."""
+        secs = self.sheet['sections']
+        s = secs[self._sheet_section(i)]
+        return [x['a'] + i - s['a'] for x in secs
+                if x is s or (s['name'] and x['name'] == s['name'] and x['b'] - x['a'] == s['b'] - s['a'])]
+
+    def _sheet_edit(self, i):
+        if not self.sheet:
+            return
+        names = leadsheet.note_names(self.song['key'], self.whole)
+        bar = self.sheet['bars'][i]
+        old = '  '.join(leadsheet.display(c, names, self.whole) for _, c in bar['chords'])
+        same = self._sheet_same_bars(i)
+        sec = self.sheet['sections'][self._sheet_section(i)]
+        d = QDialog(self.sheet_win)
+        d.setWindowTitle('Chords in bar %d' % (i + 1))
+        v = QVBoxLayout(d)
+        v.addWidget(QLabel('Chords, with a space between them. For example:  G  A/C#  or  Bm7'))
+        box = QLineEdit(old)
+        box.selectAll()
+        v.addWidget(box)
+        every = QCheckBox('Also change this bar in the other “%s” sections (%d)' % (sec['name'], len(same) - 1))
+        every.setChecked(True)
+        every.setVisible(len(same) > 1)
+        v.addWidget(every)
+        note = QLabel('', objectName='soft')
+        v.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        v.addWidget(bb)
+
+        def save():
+            text = leadsheet.typed(box.text(), self.whole)
+            if not text:
+                note.setText('Write chords like C, F#m7, Bb/D or N.C. (no chord).')
+                return
+            d.accept()
+            self._sheet_set_chords(same if every.isChecked() else [i], text)
+        bb.accepted.connect(save)
+        bb.rejected.connect(d.reject)
+        d.exec()
+
+    def _sheet_set_chords(self, bars, text):
+        """Store the chords for these bars; None goes back to the recognised ones."""
+        times = [self.sheet['bars'][k] for k in bars]
+        keep = [c for c in leadsheet.stored(self.song).get('chords') or []
+                if not any(abs(c[0] - b['t']) < 0.3 * (b['end'] - b['t']) for b in times)]
+        if text is not None:
+            keep += [[round(b['t'], 2), text] for b in times]
+        self._save_sheet(chords=sorted(keep))
+
+    def _sheet_save_sections(self, change):
+        """Save the sections as the sheet shows them, after change(items) edited the list."""
+        items = [{'t': 0.0 if s['a'] == 0 else self.sheet['bars'][s['a']]['t'], 'name': s['name']}
+                 for s in self.sheet['sections'] if s['name']]
+        self._save_sections(change(items))
+
+    def _sheet_menu(self, i, pos):
+        if not self.sheet:
+            return
+        bars, secs = self.sheet['bars'], self.sheet['sections']
+        k = self._sheet_section(i)
+        s = secs[k]
+        t = bars[i]['t'] if i else 0.0
+        end = bars[s['b'] - 1]['end']
+        at = lambda x: 0.0 if x['a'] == 0 else bars[x['a']]['t']
+        m = QMenu(self.sheet_win)
+        m.addAction('Play from bar %d' % (i + 1), lambda: self._sheet_play(i))
+        if s['name']:
+            def loop():
+                self.set_loop(bars[s['a']]['t'], end, True, jump=True)
+                if not self.player.playing:
+                    self.toggle()
+            m.addAction('Loop %s' % s['name'], loop)
+        m.addSeparator()
+        m.addAction('Change chords…', lambda: self._sheet_edit(i))
+        if bars[i]['edited']:
+            m.addAction('Use the recognised chords', lambda: self._sheet_set_chords([i], None))
+        m.addSeparator()
+        if s['name']:
+            def rename(every):
+                name = self._ask_section_name('Rename section', s['name'])
+                if name:
+                    self._sheet_save_sections(lambda items: [
+                        dict(x, name=name) if x['name'] == s['name'] and (every or x['t'] == at(s)) else x for x in items])
+            if sum(x['name'] == s['name'] for x in secs) > 1:
+                m.addAction('Rename every “%s”…' % s['name'], lambda: rename(True))
+                m.addAction('Rename only this one…', lambda: rename(False))
+            else:
+                m.addAction('Rename %s…' % s['name'], lambda: rename(False))
+
+        def move(sec):
+            self._sheet_save_sections(lambda items: [dict(x, t=t) if x['t'] == at(sec) else x for x in items])
+        if i > s['a'] or not s['name']:
+            def add():
+                name = self._ask_section_name('New section from bar %d' % (i + 1))
+                if name:
+                    self._sheet_save_sections(lambda items: [x for x in items if x['t'] != t] + [{'t': t, 'name': name}])
+            m.addAction('Start a new section here…', add)
+        if i > s['a']:
+            if s['name'] and k > 0:
+                m.addAction('Let %s start here' % s['name'], lambda: move(s))
+            if k + 1 < len(secs):
+                m.addAction('Let the next section (%s) start here' % secs[k + 1]['name'], lambda: move(secs[k + 1]))
+        elif k > 0 and s['name']:
+            m.addAction('Join with the section before',
+                        lambda: self._sheet_save_sections(lambda items: [x for x in items if x['t'] != at(s)]))
+        if sections_mod.stored(self.song) is not None:
+            m.addAction('Reset to automatic sections', self._section_reset)
+        m.addSeparator()
+        mine = leadsheet.stored(self.song)
+        lines = list(mine.get('bar_lines') or [])
+        length = (bars[i]['end'] - bars[i]['t']) / max(1, bars[i]['beats'])
+        if bars[i]['beats'] > 1:
+            m.addAction('Start this bar one beat later (from here on)', lambda: self._save_sheet(
+                bar_lines=sorted([x for x in lines if abs(x - bars[i]['t']) > 0.3 * length] +
+                                 [round(bars[i]['t'] + length, 2)])))
+        if lines:
+            m.addAction('Remove moved bar lines', lambda: self._save_sheet(bar_lines=[]))
+        m.exec(pos)
+
     # ---------- beat, tempo and key ----------
     def _analysis_of(self, song):
         try:
@@ -2027,6 +2264,10 @@ class MainWindow(QMainWindow):
 
     def _on_analyzed(self, sid, res, err):
         if not res:
+            if sid in self._sheet_busy:
+                self._sheet_busy.discard(sid)
+                self._sheet_error[sid] = err
+                self._refresh_sheet()
             if self.song and self.song['id'] == sid:
                 self.status('Could not find the beat: ' + err)
             return
@@ -2039,6 +2280,12 @@ class MainWindow(QMainWindow):
             old = {}
         if 'segments' not in res and old.get('segments'):
             res = dict(res, segments=old['segments'])
+        failed = res.pop('sheet_error', None)
+        if 'sheet' in res or failed:
+            self._sheet_busy.discard(sid)
+            self._sheet_error[sid] = failed
+        if 'sheet' not in res and old.get('sheet'):
+            res = dict(res, sheet=old['sheet'])
         fields = {'analysis': json.dumps(res)}
         if not s['bpm'] and res.get('bpm'):
             fields['bpm'] = res['bpm']
@@ -2468,6 +2715,8 @@ class MainWindow(QMainWindow):
         self.last_pos = pos
         self.wave.set_pos(pos)
         self._tick_lyrics(pos)
+        if self.sheet_win and self.sheet_win.isVisible():
+            self.sheet_win.view.set_pos(pos)
         if p.counting_in():
             self.time_lbl.setText('Count-in…')
         else:
@@ -2498,8 +2747,9 @@ class MainWindow(QMainWindow):
             self.play_btn.setIcon(self.icons['pause' if p.playing else 'play'])
             self.play_btn.setToolTip('Pause (Space)' if p.playing else 'Play (Space)')
         has = self.song is not None
-        for w in (self.export_btn, self.back_btn, self.fwd_btn):
+        for w in (self.export_btn, self.sheet_btn, self.back_btn, self.fwd_btn):
             w.setEnabled(has)
+        self._update_sheet_bar()
 
     # ---------- instruments (stems) ----------
     def _stem_dir(self, sid):
@@ -3080,6 +3330,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue('splitter', self.vsplit.saveState())
         if self.stem_proc:
             self.stem_proc.kill()
+        if self.sheet_win:
+            self.sheet_win.close()
         self.player.close()
         super().closeEvent(e)
 

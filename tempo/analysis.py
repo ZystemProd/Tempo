@@ -6,6 +6,8 @@
 * Bar start: the beat phase (of 4) with the strongest bass hits and chord changes.
 * Key: average chroma correlated with Krumhansl-Kessler major/minor key profiles.
 """
+import os
+
 import numpy as np
 
 from .audio import decode
@@ -343,8 +345,19 @@ def analyze_audio(mono, sr=SR, sections=False):
 
 
 def analyze(path, sections=False):
-    st = decode(path, SR)
-    return analyze_audio(st.mean(axis=1), sections=sections)
+    """With TEMPO_LEADSHEET set in the environment (by app.Analyzer), the result also has 'sheet':
+    the chords, bars and sections for the lead sheet. (An environment variable, so that run_tempo.py,
+    which is built into the stand-alone app, can stay as it is and the quick code update keeps working.)"""
+    mono = decode(path, SR).mean(axis=1)
+    res = analyze_audio(mono, sections=sections)
+    if os.environ.get('TEMPO_LEADSHEET'):
+        from . import leadsheet
+        try:
+            res['sheet'] = leadsheet.analyse(mono, res)
+            res['segments'] = res['sheet'].pop('segments', None) or res.get('segments') or []
+        except Exception as e:
+            res['sheet_error'] = str(e) or type(e).__name__
+    return res
 
 
 def beats_for(analysis, user_bpm=None):
