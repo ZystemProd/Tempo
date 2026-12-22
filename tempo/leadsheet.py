@@ -88,6 +88,60 @@ def _chord_changes(P):
     return c - c.mean()
 
 
+def _learn_from_repeats(scores, seventh, P, edges, starts, meter):
+    """A verse that comes back is easier to hear the second time: add what the same bar says in the other
+    places where the chords around it are the same."""
+    full = [i for i, j in zip(starts, starts[1:]) if j - i == meter]
+    n = len(full)
+    if n < 8:
+        return scores, seventh
+    fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
+    X = np.array([np.r_[tuple(P[fr[a]:max(fr[a] + 1, fr[b]), :86].mean(axis=0)
+                              for a, b in ((i, i + (meter + 1) // 2), (i + meter // 2, i + meter)))] for i in full])
+    S = _unit(X) @ _unit(X).T
+    around = np.zeros((n, n))  # how alike the 8 bars around two bars are, before, after or on both sides
+    pad = np.pad(S, 7, constant_values=0.0)
+    for lag in range(1, n):
+        d = np.diagonal(pad, lag)
+        run = np.convolve(d, np.ones(8) / 8, mode='valid')  # run[k]: bars k-7 .. k
+        best = np.lib.stride_tricks.sliding_window_view(run, 8).max(axis=1)[:n - lag]
+        k = np.arange(len(best))
+        around[k, k + lag] = around[k + lag, k] = best
+    W = np.where(S > 0.6, np.maximum(0, around - 0.75), 0) / 0.25
+    out, out7 = scores.copy(), seventh.copy()
+    B7 = np.array([seventh[i:i + meter] for i in full])
+    B = np.array([scores[i:i + meter] for i in full])
+    top = W.max(axis=1)
+    for a, i in enumerate(full):
+        if top[a] > 0:
+            other = np.tensordot(W[a], B, axes=1) / W[a].sum()
+            out[i:i + meter] += top[a] * other
+            out7[i:i + meter] = (B7[a] + np.tensordot(W[a], B7, axes=1)) / (1 + W[a].sum())
+    return out, out7
+
+
+def _sevenths(labels, seventh, starts):
+    """Decide bar by bar if a plain major or minor chord has a 7th: the network is careful with them."""
+    out = list(labels)
+    line = set(starts)
+    i = 0
+    while i < len(labels):
+        j = i + 1
+        while j < len(labels) and labels[j] == labels[i] and j not in line:
+            j += 1
+        root, _, kind = labels[i].partition(':')
+        base = {'maj': 'maj', 'maj7': 'maj', '7': 'maj', 'min': 'min', 'min7': 'min'}.get(kind)
+        if base:
+            _, major, minor = seventh[i:j].mean(axis=0)
+            if base == 'maj':
+                new = 'maj7' if major > max(0.33, minor) else '7' if minor > 0.33 else 'maj'
+            else:
+                new = 'min7' if minor > 0.42 else 'min'
+            out[i:j] = [root + ':' + new] * (j - i)
+        i = j
+    return out
+
+
 def _unit(X):
     return X / (np.linalg.norm(X, axis=-1, keepdims=True) + 1e-9)
 
@@ -122,13 +176,26 @@ def _find_sections(harmony, sound):
     rep = rep[:n]
     rep[0] = 0
     cut += 0.8 * rep / (rep.max() + 1e-9)
-    # 3. the best division: strong boundaries, usual lengths, not too many sections
+    # 3. where other parts of the song start or stop being alike: row i of `alike` says how alike bar i is
+    # to the bar any number of bars earlier or later
+    for S in (np.maximum(0, H - 0.5) * 2, np.maximum(0, Z)):
+        alike = np.zeros((n, 2 * n))
+        for i in range(n):
+            alike[i, n - i:2 * n - i] = S[i]
+        cum = np.vstack([np.zeros(2 * n), np.cumsum(alike, axis=0)])
+        nov = np.zeros(n)
+        for i in range(2, n - 1):
+            k = min(4, i, n - i)
+            nov[i] = np.linalg.norm(cum[i + k] - 2 * cum[i] + cum[i - k]) / k
+        nov = np.maximum(0, nov - np.median(nov))
+        cut += 0.5 * nov / (nov.max() + 1e-9)
+    # 4. the best division: strong boundaries, usual lengths, not too many sections
     best = np.full(n + 1, -np.inf)
     best[0] = 0.0
     prev = np.zeros(n + 1, dtype=int)
     for j in range(1, n + 1):
         for i in range(max(0, j - 32), j):
-            s = best[i] + (cut[i] if i else 0.0) - 0.55 - 0.8 * _length_cost(j - i) - 0.06 * max(0, j - i - 16)
+            s = best[i] + (cut[i] if i else 0.0) - 0.8 - 1.65 * _length_cost(j - i) - 0.1 * max(0, j - i - 16)
             if s > best[j]:
                 best[j], prev[j] = s, i
     starts = []
@@ -137,7 +204,7 @@ def _find_sections(harmony, sound):
         j = int(prev[j])
         starts.append(j)
     starts = starts[::-1]
-    # 4. sections with the same chords and a similar sound get the same letter
+    # 5. sections with the same chords and a similar sound get the same letter
     ends = starts[1:] + [n]
     seg = list(zip(starts, ends))
     labels, first = [], []
@@ -196,8 +263,13 @@ def analyse(mono, P=None, act=None, band=None):
         pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
     pen[starts] = 9.0
     names, scores = chords_mod.beat_scores(P, edges)
-    path = chords_mod.decode(scores, pen)
-    chords = [[round(float(beats[i]), 3), names[c]] for i, c in enumerate(path) if i == 0 or c != path[i - 1]]
+    fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
+    scores[:, 0] -= np.diff(fr)  # 'no chord' has to be clear: quiet chords make the network doubt
+    seventh = np.array([mean(P[:, 86:89], a, b) for a, b in zip(fr[:-1], fr[1:])])
+    scores, seventh = _learn_from_repeats(scores, seventh, P, edges, starts, meter)
+    labels = [names[c] for c in chords_mod.decode(scores, pen)]
+    labels = _sevenths(labels, seventh, starts)
+    chords = [[round(float(beats[i]), 3), c] for i, c in enumerate(labels) if i == 0 or c != labels[i - 1]]
     # silence at the start and end is not part of the song
     rms = np.array([np.sqrt(np.mean(mono[int(a * chords_mod.SR):max(int(b * chords_mod.SR), int(a * chords_mod.SR) + 1)] ** 2))
                     for a, b in zip(edges[:-1], edges[1:])])
