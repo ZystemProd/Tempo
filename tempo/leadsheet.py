@@ -17,7 +17,7 @@ import numpy as np
 from . import beats as beats_mod
 from . import chords as chords_mod
 
-VERSION = 2
+VERSION = 3
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -232,19 +232,27 @@ def _find_sections(harmony, sound):
     return starts, labels, cut / (cut.max() + 1e-9)
 
 
-def analyse(mono, P=None, act=None, band=None):
+def analyse(mono, P=None, act=None, band=None, P2=None):
     """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
     named A, B, C...). band: the same song without drums and vocals, if
-    there is one. P, act: the output of the two networks, when it is already known."""
+    there is there is one. P, act, P2: the output of the chord, beat and second chord network, when already known."""
     from . import analysis
     mono = np.asarray(mono, dtype=np.float32)
     duration = len(mono) / chords_mod.SR
+    if band is not None and abs(len(band) - len(mono)) >= chords_mod.SR:
+        band = None
+
+    def heard(network):
+        A = network(mono)
+        if band is not None:  # drums and vocals hide chords
+            B = network(np.asarray(band, dtype=np.float32))
+            n = min(len(A), len(B))
+            A[:n] = (A[:n] + B[:n]) / 2
+        return A
     if P is None:
-        P = chords_mod.probabilities(mono)
-        if band is not None and abs(len(band) - len(mono)) < chords_mod.SR:  # drums and vocals hide chords
-            Q = chords_mod.probabilities(np.asarray(band, dtype=np.float32))
-            n = min(len(P), len(Q))
-            P[:n] = (P[:n] + Q[:n]) / 2
+        P = heard(chords_mod.probabilities)
+    if P2 is None:
+        P2 = heard(chords_mod.probabilities2)
     if act is None:
         act = beats_mod.activations(mono)
     change = _chord_changes(P)[:len(act)]
@@ -262,7 +270,7 @@ def analyse(mono, P=None, act=None, band=None):
     if meter % 2 == 0:  # the middle of the bar
         pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
     pen[starts] = 9.0
-    names, scores = chords_mod.beat_scores(P, edges)
+    names, scores = chords_mod.beat_scores(P, edges, P2)
     fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
     scores[:, 0] -= np.diff(fr)  # 'no chord' has to be clear: quiet chords make the network doubt
     seventh = np.array([mean(P[:, 86:89], a, b) for a, b in zip(fr[:-1], fr[1:])])
