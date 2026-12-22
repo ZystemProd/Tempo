@@ -14,6 +14,7 @@ import threading
 STEPS = {
     'open': (2, 'Opening the song…'),
     'chords': (29, 'Listening to the chords…'),
+    'chords2': (2, 'Checking the chords…'),
     'beats': (25, 'Finding the beats…'),
     'bars': (6, 'Finding the bar lines…'),
     'sections': (1, 'Finding the sections…'),

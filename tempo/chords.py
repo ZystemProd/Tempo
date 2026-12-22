@@ -243,15 +243,18 @@ def probabilities2(mono):
     if len(mono) < 8192:
         mono = np.pad(mono, (0, 8192 - len(mono)))
     piece = 10 * SR
+    progress.step('chords2', 3)
     X = np.vstack([cqt(mono[i:i + piece], 0.0, 144, 24, 2048, hybrid=False)
                    for i in range(0, len(mono), piece) if i == 0 or len(mono) - i > 4096])
     with np.load(WEIGHTS2) as f:
         w = {k: f[k].astype(np.float32) for k in f.files}
     X = (np.log(X + 1e-6) - w['mean']) / w['std']
     n, out = len(X), 0
+    progress.tick()
     for shift in (0, 54):  # twice, so that no moment is at the edge of its piece both times
         p = np.pad(X, ((shift, 108 - (n + shift) % 108), (0, 0)))
         out = out + _transformer(p.reshape(-1, 108, 144), w).reshape(len(p), 25)[shift:shift + n]
+        progress.tick()
     return out / 2
 
 

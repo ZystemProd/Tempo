@@ -236,7 +236,7 @@ def _find_sections(harmony, sound):
 def analyse(mono, P=None, act=None, band=None, P2=None):
     """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
     named A, B, C...). band: the same song without drums and vocals, if
-    there is there is one. P, act, P2: the output of the chord, beat and second chord network, when already known."""
+    there is one. P, act, P2: the output of the chord, beat and second chord network, when already known."""
     from . import analysis
     mono = np.asarray(mono, dtype=np.float32)
     duration = len(mono) / chords_mod.SR
