@@ -7,15 +7,12 @@ import sys
 import tempfile
 import threading
 import time
-import types
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = tempfile.mkdtemp()
-os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-sys.path.insert(0, ROOT)
 
 import numpy as np  # noqa: E402
 
+import sandbox  # noqa: E402
 from tempo import audio  # noqa: E402
 from tempo.library import Library  # noqa: E402
 from tempo.sync import SyncFolder  # noqa: E402
@@ -153,30 +150,14 @@ assert s['tags'] == s['notes'] == '39' and {'tags', 'notes'} <= set(json.loads(s
 print('library and sync: all right')
 
 # ---------------------------------------------------------------- the window
-os.environ['HOME'] = os.path.join(WORK, 'home')  # a library of its own
-from PySide6.QtCore import QStandardPaths  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-QStandardPaths.setTestModeEnabled(True)
 sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
 
 
-class _Stream:
-    latency = 0.0
-    active = True
-
-    def __init__(self, **k):
-        pass
-
-    start = stop = close = abort = lambda self: None
-
-
-_sd = types.ModuleType('sounddevice')
-_sd.query_devices = lambda kind=None: {'default_samplerate': 44100.0}
-_sd.OutputStream = _Stream
-sys.modules['sounddevice'] = _sd
-
 from tempo import app as tapp  # noqa: E402
+
+sandbox.separate(tapp, os.path.join(WORK, 'window'))
 
 QApplication.setApplicationName('Tempo')
 qa = QApplication([])
