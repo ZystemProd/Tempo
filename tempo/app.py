@@ -2036,6 +2036,7 @@ class MainWindow(QMainWindow):
         if not self.sheet_win:
             w = self.sheet_win = LeadSheetWindow(self)
             w.compact.setChecked(self.settings.value('sheet_compact', 'false') in (True, 'true'))
+            w.words.setChecked(self.settings.value('sheet_words', 'true') in (True, 'true'))
             w.play_btn.clicked.connect(self.toggle)
             w.setting.connect(self._sheet_setting)
             w.view.bar_clicked.connect(self._sheet_play)
@@ -2084,7 +2085,9 @@ class MainWindow(QMainWindow):
         if not self.sheet['bars']:
             w.show_message('No bars found in this song.')
             return
-        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole)
+        words = (leadsheet.words_in_bars(self.ly_lines, self.ly_offset, self.sheet['bars'])
+                 if self.ly_song == s['id'] and self.ly_synced else None)
+        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, words)
         w.view.set_pos(self.player.position())
 
     def _update_sheet_bar(self):
@@ -2095,7 +2098,7 @@ class MainWindow(QMainWindow):
         w.play_btn.setText('Pause' if p.playing else 'Play')
         w.play_btn.setEnabled(s is not None)
         w.title.setText((s['title'] or 'Untitled') if s else '')
-        bits = []
+        bits, info = [], {}
         if s:
             key = s['key'] or ''
             if key and self.whole:
@@ -2104,11 +2107,14 @@ class MainWindow(QMainWindow):
                 key = ' '.join([leadsheet.display(m[0], names, self.whole)] + m[1:])
             bits = [s['artist'], key, '%g BPM' % round(s['bpm'] * p.speed, 1) if s['bpm'] else '',
                     'pitch %+d' % self.whole if self.whole else '']
+            info = {'title': s['title'] or 'Untitled', 'artist': s['artist'] or '', 'key': key, 'pitch': bits[3],
+                    'bpm': '%d' % round(s['bpm'] * p.speed) if s['bpm'] else ''}
         w.sub.setText('  ·  '.join(b for b in bits if b))
         if self.sheet and w.view.sheet is self.sheet and w.view.semis != self.whole:
             w.view.names = leadsheet.note_names(s['key'], self.whole)
             w.view.semis = self.whole
             w.view.update()
+        w.view.set_info(info)
 
     def _save_sheet(self, **changes):
         d = dict(leadsheet.stored(self.song), **changes)
@@ -2120,6 +2126,9 @@ class MainWindow(QMainWindow):
     def _sheet_setting(self, name, value):
         if name == 'compact':  # how you like to read, so the same for all songs
             self.settings.setValue('sheet_compact', 'true' if value else 'false')
+            return
+        if name == 'words':
+            self.settings.setValue('sheet_words', 'true' if value else 'false')
             return
         if not self.song or not self.sheet:
             return

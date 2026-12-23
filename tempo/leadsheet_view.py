@@ -1,20 +1,52 @@
-"""The lead sheet window: sections with their bars and chords, following the music."""
+"""The lead sheet window: a printed page with staves, chords and words, following the music."""
+import os
 import re
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen, QShortcut
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtCore import QMarginsF, QPointF, QRectF, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QFontMetricsF, QKeySequence, QPageSize,
+                           QPainter, QPdfWriter, QPen, QShortcut)
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
+                               QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import leadsheet
-from . import sections as sections_mod
 
-INK, BG, CELL, BAR_LINE, LINE, SOFT = '#f1ece2', '#151311', '#1f1c1a', '#6d645a', '#34302d', '#a59d91'
+DESK, PAPER, INK, SOFT = '#2b2725', '#ffffff', '#111111', '#6a6a6a'
+NOW, HOVER, RED = '#ffe45c', '#f1efe9', '#c8174a'
 HINT = 'Click a bar to play from it. Double-click to change its chords. Right-click for more.'
 HINT_COMPACT = ('Click a bar to play from it. Double-click to change its chords every time it is played. '
                 'Right-click to choose which time to play.')
-BRACKET = 20  # room above a row for the brackets of 1st and 2nd endings
+WIDTH = 1000.0  # the page is designed this wide, then scaled to the window
+A4 = 2 ** 0.5
+BRACKET = 18  # room above a row for the brackets of 1st and 2nd endings
+CHORDS, STAFF, SPACE = 36, 32, 8  # height of the chords and the staff, and the space between two staff lines
+VERSE = 18  # height of a line of words
 _SPLIT = re.compile(r'^([A-G])([#b]?)([^/]*)(/.*)?$')
+_CLEF, _SHARP, _FLAT, _SLASH, _REST, _QUARTER, _EIGHTH = '\ue050', '\ue262', '\ue260', '\ue101', '\ue4e3', '\ue1d5', '\ue1d7'
+_SHARPS_AT, _FLATS_AT = (0, 1.5, -0.5, 1, 2.5, 0.5, 2), (2, 0.5, 2.5, 1, 3, 1.5, 3.5)  # spaces below the top line
+_SIGN = re.compile(r'([#♯♭]|(?<=[A-G])b|b(?=\d))')  # sharps and flats in the name of a chord or key
+_fonts = {}
+
+
+def _family(name):
+    """The fonts in tempo/assets, or something close when they can't be read."""
+    if not _fonts:
+        for key, files in (('text', ('LibreBaskerville-Regular.ttf', 'LibreBaskerville-Bold.ttf')), ('music', ('TempoMusic.otf',))):
+            for f in files:
+                try:
+                    with open(os.path.join(os.path.dirname(__file__), 'assets', f), 'rb') as h:
+                        n = QFontDatabase.addApplicationFontFromData(h.read())
+                except OSError:
+                    n = -1
+                found = QFontDatabase.applicationFontFamilies(n) if n >= 0 else []
+                _fonts.setdefault(key, found[0] if found else 'Georgia')
+    return _fonts[name]
+
+
+def _font(px, bold=False):
+    f = QFont(_family('text'))
+    f.setPixelSize(max(6, round(px)))
+    f.setBold(bold)
+    return f
 
 
 class SheetView(QWidget):
@@ -24,23 +56,31 @@ class SheetView(QWidget):
     bar_edit = Signal(int)
     bar_menu = Signal(int, object)
     row_changed = Signal(int, int)  # top and height of the row that is playing
+    now_changed = Signal(int)       # the bar that is playing, or -1
 
-    def __init__(self):
+    def __init__(self, printing=False):
         super().__init__()
         self.setMouseTracking(True)
+        self.printing = printing
         self.sheet = None
         self.compact = False
+        self.show_words = True
+        self.words = None  # for every bar None or (beat, text)
+        self.info = {}     # title, artist, key, bpm, pitch
         self.names = leadsheet.note_names('')
         self.semis = 0
         self.cur = -1     # the bar that is playing
         self.hover = -1   # the cell under the mouse
+        self.s = 1.0      # size compared to the design
         self.blocks = []
         self.cells = []   # (QRectF, written bar)
+        self.rows = []    # the staves, from top to bottom
         self.heads = []   # (QRectF, block)
         self.where = {}   # bar -> index of its cell
 
-    def set_sheet(self, sheet, names, semis):
+    def set_sheet(self, sheet, names, semis, words=None):
         self.sheet, self.names, self.semis = sheet, names, semis
+        self.words = words if words and any(words) else None
         self.cur = self.hover = -1
         self._write()
 
@@ -50,6 +90,18 @@ class SheetView(QWidget):
             self.hover = -1
             self._write()
 
+    def set_words(self, on):
+        if on != self.show_words:
+            self.show_words = on
+            self._arrange()
+
+    def set_info(self, info):
+        if info != self.info:
+            old, self.info = self.info, info
+            if any(old.get(k) != info.get(k) for k in ('key', 'pitch')):
+                self._arrange()  # the key signature may need more or less room
+            self.update()
+
     def _write(self):
         self.blocks = (leadsheet.compact if self.compact else leadsheet.plain)(self.sheet) if self.sheet else []
         self._arrange()
@@ -57,35 +109,113 @@ class SheetView(QWidget):
     def resizeEvent(self, e):
         self._arrange()
 
+    # ---------- where everything goes ----------
     def _arrange(self):
-        self.cells, self.heads, self.where = [], [], {}
+        self.cells, self.rows, self.heads, self.where = [], [], [], {}
         if not self.sheet or not self.sheet['bars']:
             self.setMinimumHeight(0)
             self.update()
             return
-        W = self.width()
+        s = self.s = 1.0 if self.printing else max(0.7, min(1.4, self.width() / WIDTH))
+        wide = WIDTH if self.printing else min(self.width() - 16.0, WIDTH * s - 24)
+        self.page = QRectF((self.width() - wide) / 2 if not self.printing else 0, 0 if self.printing else 8, wide, 0)
+        x0, x1 = self.page.left() + 46 * s, self.page.right() - 46 * s
+        self.x0 = x0
+        self.sign = leadsheet.key_signature(self.info.get('key'))  # already transposed
+        meter_at = 40 + 8.5 * abs(self.sign)
+        self.meter_x = x0 + meter_at * s
+        left = (meter_at + (32 if self.sheet['meter'] > 9 else 22) + 16) * s
+        labels = _font(15 * s, True)
+        width = lambda b: QFontMetricsF(labels).horizontalAdvance(b['name']) + 18 * s
+        above = any(width(b) > left - 4 * s for b in self.blocks)  # names over the chords instead of beside them
         per_row = self.sheet['per_row']
-        left = max(96, min(170, W * 0.14))
-        wide = W - left - 28
-        cw = wide / per_row
-        most = max(per_row, min(2 * per_row, int(wide / 110)))
-        self.rh = max(44.0, min(92.0, cw * 0.36))
-        y = 8.0
+        room = x1 - x0 - left
+        most = max(per_row, min(2 * per_row, int(room / (110 * s))))
+        y = self.page.top() + 142 * s
+        self.head_bottom = y
         for block in self.blocks:
             at, bracket_rows = self._places(block['runs'], per_row, most)
-            tops, top = [], y
+            written = [c for run in block['runs'] for c in run]
+            top = y
             for r in range(at[-1][0] + 1):
-                top += BRACKET if r in bracket_rows else 0
-                tops.append(top)
-                top += self.rh
-            self.heads.append((QRectF(12, tops[0], left - 16, top - tops[0]), block))
-            for (r, c, n), cell in zip(at, (x for run in block['runs'] for x in run)):
-                for i in cell['bars']:
-                    self.where[i] = len(self.cells)
-                self.cells.append((QRectF(left + 8 + c * wide / n, tops[r], wide / n, self.rh), cell))
-            y = top + 14
-        self.setMinimumHeight(int(y + 6))
+                mine = [(c, n, cell) for (q, c, n), cell in zip(at, written) if q == r]
+                row = {'top': y, 'x0': x0, 'cells': [], 'name': '', 'label': None}
+                if r == 0 and block['name']:
+                    row['name'] = block['name']
+                    row['label'] = QRectF(x0, y - (0 if above else 7 * s), min(width(block), x1 - x0), 24 * s)
+                    y += 28 * s if above else 0
+                y += BRACKET * s if r in bracket_rows else 0
+                hit = y
+                y += CHORDS * s
+                row['staff'] = y
+                y += (STAFF + 14) * s
+                notes = [leadsheet.note_texts(self.sheet, cell, self.names, self.semis) for _, _, cell in mine]
+                row['notes'] = y if any(notes) else None
+                y += 13 * s if any(notes) else 0
+                rects = [QRectF(x0 + left + c * room / n, hit, room / n, 0) for c, n, _ in mine]
+                y = self._place_words(row, rects, [cell for _, _, cell in mine], y)
+                for rect, (c, _, cell) in zip(rects, mine):
+                    rect.setHeight(y - hit)
+                    for i in cell['bars']:
+                        self.where[i] = len(self.cells)
+                    row['cells'].append(len(self.cells))
+                    self.cells.append((rect, cell))
+                row['bottom'] = y
+                self.rows.append(row)
+                y += 8 * s
+            row['end'] = 'final' if block is self.blocks[-1] else 'double'
+            self.heads.append((QRectF(x0, top, left - 4 * s, y - top), block))
+            y += 8 * s
+        self.page.setHeight(y + 34 * s - self.page.top())
+        self.setMinimumHeight(int(self.page.bottom() + 12))
         self.update()
+
+    def _place_words(self, row, rects, cells, y):
+        """Decide which words stand under the bars of a row, and where. -> the bottom of the row
+        row['verses']: [(label, times it is for or None, top, [(cell in the row, x, [lines])])]."""
+        s = self.s
+        row['verses'], row['changing'] = [], False
+        if not self.words or not self.show_words:
+            return y + 2 * s
+        times = max(c['times'] for c in cells)
+        said = [[(self.words[c['bars'][c['passes'].index(k)]] or (0, '')) if k in c['passes'] else (0, '')
+                 for c in cells] for k in range(times)]
+        groups = []  # times that are sung with the same words share a line
+        for k in range(times):
+            if any(t for _, t in said[k]):
+                same = next((g for g in groups if [t for _, t in said[g[0]]] == [t for _, t in said[k]]), None)
+                if same:
+                    same.append(k)
+                else:
+                    groups.append([k])
+        f = _font(13.5 * s)
+        fm = QFontMetricsF(f)
+        row['changing'] = len(groups) > 4 and not self.printing  # too many verses: show the one that is sung
+        heights = []
+        for g in groups:
+            put = []
+            for i, (rect, cell) in enumerate(zip(rects, cells)):
+                beat, text = said[g[0]][i]
+                if text:
+                    first, last = self._inside(rect, cell)
+                    end = rect.right() - 5 * s
+                    lines = _wrap(text, fm, end - first)
+                    beats = self.sheet['bars'][cell['show']]['beats']
+                    x = first + (last - first) * beat / beats if len(lines) == 1 else first
+                    put.append((i, max(first, min(x, end - fm.horizontalAdvance(lines[0]))), lines))
+            label = ', '.join(str(k + 1) for k in g) + '.' if times > 1 and len(groups) > 1 else ''
+            high = max(len(p[2]) for p in put) * VERSE * s
+            row['verses'].append((label, g, y, put))
+            heights.append(high)
+            if not row['changing']:
+                y += high
+        return y + (max(heights) if row['changing'] else 0) + 5 * s
+
+    def _inside(self, rect, cell):
+        """Where the first beat of a bar starts and the last one ends."""
+        s = self.s
+        opens = 16 if cell['open'] and rect.left() > self.meter_x + 60 * s else 0  # first bar: the sign is before it
+        return rect.left() + (9 + opens) * s, rect.right() - (17 if cell['close'] else 3) * s
 
     @staticmethod
     def _places(runs, per_row, most):
@@ -118,6 +248,7 @@ class SheetView(QWidget):
                 columns[r] = max(per_row, c, columns.get(r, 0))
         return [(r, c, columns[r]) for r, c in at], brackets
 
+    # ---------- following the music, and the mouse ----------
     def set_pos(self, t):
         """Light up the bar at t seconds."""
         if not self.sheet:
@@ -127,24 +258,27 @@ class SheetView(QWidget):
         if not (0 <= i < len(bars) and bars[i]['t'] - 0.02 <= t < bars[i]['end'] - 0.02):
             i = next((k for k, b in enumerate(bars) if b['t'] - 0.02 <= t < b['end'] - 0.02), -1)
         if i != self.cur:
+            before = self._time_shown()
             old, self.cur = self.cur, i
-            for k in (old, i):
-                for r in self._touched(k):
-                    self.update(r.toAlignedRect().adjusted(-3, -3, 3, 3))
+            if self._time_shown() != before:
+                self.update()  # another time through a repeat: other words and counts
+            else:
+                for k in (old, i):
+                    if k in self.where:
+                        self.update(self._rect(k).toAlignedRect().adjusted(-3, -3, 3, 3))
+            self.now_changed.emit(i)
             if i >= 0 and (old < 0 or self._rect(old).top() != self._rect(i).top()):
                 self.show_playing()
 
     def _rect(self, bar):
         return self.cells[self.where[bar]][0]
 
-    def _touched(self, bar):
-        """What looks different when this bar starts or stops playing."""
-        if bar not in self.where:
-            return []
-        r, cell = self.cells[self.where[bar]]
-        if cell['group'] is None:
-            return [r]
-        return [r] + [q for q, x in self.cells if x['group'] == cell['group'] and x['open']]
+    def _time_shown(self):
+        """The repeat that is playing and which time it is played."""
+        if self.cur not in self.where:
+            return None
+        cell = self.cells[self.where[self.cur]][1]
+        return None if cell['group'] is None else (cell['group'], cell['passes'][cell['bars'].index(self.cur)])
 
     def show_playing(self):
         if self.cur in self.where:
@@ -157,10 +291,8 @@ class SheetView(QWidget):
 
     def _time_now(self, group):
         """Which time a repeat is being played, from 0, or None when the music is somewhere else."""
-        if group is None or self.cur not in self.where:
-            return None
-        cell = self.cells[self.where[self.cur]][1]
-        return cell['passes'][cell['bars'].index(self.cur)] if cell['group'] == group else None
+        now = self._time_shown()
+        return now[1] if now and now[0] == group else None
 
     def _bar_of(self, k):
         """The bar a click on cell k means: the one of the time that is being played, else the first."""
@@ -200,67 +332,82 @@ class SheetView(QWidget):
         self.hover = -1
         self.update()
 
-    def _chord(self, p, text, box, color, size):
-        """One chord, centred in box: a big root with a smaller quality, made smaller when it is long."""
-        m = _SPLIT.match(text)
-        while True:
-            big, small, bass = QFont(self.font()), QFont(self.font()), QFont(self.font())
-            big.setPixelSize(int(size))
-            big.setWeight(QFont.DemiBold)
-            small.setPixelSize(max(9, int(size * 0.66)))
-            bass.setPixelSize(max(9, int(size * 0.85)))
-            if m:
-                parts = [(m.group(1) + m.group(2).replace('#', '♯').replace('b', '♭'), big),
-                         (re.sub(r'b(?=\d)', '♭', m.group(3)).replace('#', '♯'), small),
-                         ((m.group(4) or '').replace('#', '♯').replace('b', '♭'), bass)]
-            else:
-                parts = [(text, small)]
-            parts = [(x, f, QFontMetricsF(f).horizontalAdvance(x)) for x, f in parts if x]
-            w = sum(x[2] for x in parts)
-            if w <= box.width() - 6 or size <= 11:
-                break
-            size *= 0.9
-        x = box.center().x() - w / 2
-        y = box.center().y() + size * 0.36
-        p.setPen(QColor(color))
-        for s, f, a in parts:
-            p.setFont(f)
-            p.drawText(QPointF(x, y), s)
-            x += a
-
     def _tip(self, cell):
         """Which bars a written bar stands for, and what differs between them."""
-        if len(cell['bars']) < 2:
-            return ''
         n = [str(i + 1) for i in cell['bars']]
+        if len(n) < 2:
+            return 'Bar ' + n[0]
         return '\n'.join(['Bars %s and %s' % (', '.join(n[:-1]), n[-1])] +
                          leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
 
-    def _repeat_sign(self, p, r, opens, color):
-        """A thick and a thin line with two dots, inside the left or right edge of a bar."""
-        x, d = (r.left(), 1) if opens else (r.right(), -1)
-        p.fillRect(QRectF(min(x, x + d * 4), r.top(), 4, r.height()), color)
-        p.fillRect(QRectF(min(x + d * 6.5, x + d * 8), r.top(), 1.5, r.height()), color)
+    # ---------- painting ----------
+    def _symbol(self, p, x, y, sign, size=STAFF):
+        """A music symbol; its size is the height of a staff with that size of symbols."""
+        f = QFont(_family('music'))
+        f.setPixelSize(max(4, round(size * self.s)))
+        if p:
+            p.setFont(f)
+            p.drawText(QPointF(x, y), sign)
+        return QFontMetricsF(f).horizontalAdvance(sign)
+
+    def _text(self, p, x, y, parts, size, bold=False):
+        """Draw [(text, size compared to `size`), ...] from x and return the width; p None only measures.
+        Sharps and flats come from the music font: many text fonts don't have them."""
+        start = x
+        for part, k in parts:
+            f = _font(size * k, bold)
+            for t in _SIGN.split(part):
+                if t in ('#', '♯', 'b', '♭'):
+                    sharp = t in '#♯'
+                    high = size * k * (1.15 if sharp else 1.35) / self.s
+                    x += size * 0.04
+                    if p:
+                        x += self._symbol(p, x, y - size * k * (0.34 if sharp else 0.2), _SHARP if sharp else _FLAT, high)
+                    else:
+                        x += self._symbol(None, 0, 0, _SHARP if sharp else _FLAT, high)
+                    x += size * 0.04
+                elif t:
+                    if p:
+                        p.setFont(f)
+                        p.drawText(QPointF(x, y), t)
+                    x += QFontMetricsF(f).horizontalAdvance(t)
+        return x - start
+
+    def _chord(self, p, text, x, y, room):
+        """One chord from x: a big root with a smaller quality, made smaller when there is little room."""
+        m = _SPLIT.match(text)
+        size = (20 if m else 14) * self.s
+        parts = [(m.group(1) + m.group(2), 1.0), (m.group(3), 0.74), (m.group(4) or '', 0.8)] if m else [(text, 1.0)]
+        while self._text(None, 0, 0, parts, size, True) > room and size > 9 * self.s:
+            size *= 0.93
+        self._text(p, x, y, parts, size, True)
+
+    def _repeat_sign(self, p, x, y, opens):
+        """A thick and a thin line with two dots. x: the left edge of an opening sign, the right one of a closing sign."""
+        s, d = self.s, 1 if opens else -1
+        for a, w in ((0, 4), (6.5, 1.3)):
+            p.fillRect(QRectF(min(x + d * a * s, x + d * (a + w) * s), y, w * s, STAFF * s), QColor(INK))
         p.setPen(Qt.NoPen)
-        p.setBrush(color)
-        gap = min(8.0, r.height() * 0.12)
-        for dy in (-gap, gap):
-            p.drawEllipse(QPointF(x + d * 13, r.center().y() + dy), 2.4, 2.4)
+        p.setBrush(QColor(INK))
+        for k in (1.5, 2.5):
+            p.drawEllipse(QPointF(x + d * 12 * s, y + k * SPACE * s), 1.9 * s, 1.9 * s)
         p.setBrush(Qt.NoBrush)
 
-    def _bracket(self, p, r, cell, color, font):
+    def _bracket(self, p, r, cell):
         """The part of an ending's bracket that is above this bar."""
-        y = r.top() - BRACKET + 4
-        p.setPen(QPen(color, 1.5))
-        x0, x1 = r.left() + (2 if cell['first'] else 0), r.right() - (3 if cell['last'] else 0)
+        s = self.s
+        y = r.top() - (BRACKET - 4) * s
+        p.setPen(QPen(QColor(INK), 1.3 * s))
+        x0, x1 = r.left() + (1.5 * s if cell['first'] else 0), r.right() - (4 * s if cell['last'] else 0)
         p.drawLine(QPointF(x0, y), QPointF(x1, y))
         if cell['first']:
-            p.drawLine(QPointF(x0, y), QPointF(x0, r.top() - 1))
-            p.setFont(font)
-            text = QFontMetricsF(font).elidedText(_times(cell['ending']), Qt.ElideRight, r.width() - 14)
-            p.drawText(QPointF(x0 + 6, y + 13), text)
+            p.drawLine(QPointF(x0, y), QPointF(x0, y + 24 * s))
+            f = _font(12 * s, True)
+            p.setFont(f)
+            p.drawText(QPointF(x0 + 6 * s, y + 13 * s),
+                       QFontMetricsF(f).elidedText(_times(cell['ending']), Qt.ElideRight, r.width() - 12 * s))
         if cell['last'] and cell['close']:
-            p.drawLine(QPointF(x1, y), QPointF(x1, r.top() - 1))
+            p.drawLine(QPointF(x1, y), QPointF(x1, y + 24 * s))
 
     def paintEvent(self, e):
         if not self.sheet:
@@ -268,87 +415,208 @@ class SheetView(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         clip = QRectF(e.rect())
-        f = QFont(self.font())
-        for r, s in self.heads:
-            if not r.intersects(clip):
-                continue
-            col = QColor(sections_mod.color_for(s['color'])) if s['name'] else QColor(SOFT)
-            p.fillRect(QRectF(r.left(), r.top(), 4, r.height()), col)
-            f.setWeight(QFont.DemiBold)
-            for px in (16, 15, 14, 13, 12):
-                f.setPixelSize(px)
-                if QFontMetricsF(f).horizontalAdvance(s['name']) <= r.width() - 14:
-                    break
+        p.fillRect(clip, QColor(DESK))
+        p.fillRect(self.page, QColor(PAPER))
+        if clip.top() < self.head_bottom:
+            self.paint_title(p)
+        for row in self.rows:
+            if row['top'] - 14 * self.s < clip.bottom() and row['bottom'] + 8 * self.s > clip.top():
+                self.paint_row(p, row)
+        p.end()
+
+    def paint_title(self, p):
+        """The title in the middle, with the key and tempo on the left and the artist on the right."""
+        s, info = self.s, self.info
+        x0, x1 = self.x0, self.page.right() - 46 * s
+        top = self.page.top()
+        p.setPen(QColor(INK))
+        title, size = info.get('title') or '', 32 * s
+        while size > 18 * s and QFontMetricsF(_font(size, True)).horizontalAdvance(title) > x1 - x0:
+            size *= 0.94
+        f = _font(size, True)
+        p.setFont(f)
+        p.drawText(QRectF(x0, top + 34 * s, x1 - x0, 46 * s), Qt.AlignCenter,
+                   QFontMetricsF(f).elidedText(title, Qt.ElideRight, x1 - x0))
+        f = _font(14 * s)
+        fm = QFontMetricsF(f)
+        y = top + 116 * s
+        x = x0
+        left = [t for t in (info.get('key'), info.get('pitch')) if t]
+        for k, text in enumerate(left):
+            more = k + 1 < len(left) or info.get('bpm')
+            x += self._text(p, x, y, [(text + (', ' if more else ''), 1.0)], 14 * s) + 5 * s
+        if info.get('bpm'):
+            x += self._symbol(p, x, y - 2 * s, _EIGHTH if self._eighths() else _QUARTER, 24)
             p.setFont(f)
-            p.setPen(col)
-            name = QFontMetricsF(f).elidedText(s['name'] or 'Start', Qt.ElideRight, r.width() - 14)
-            p.drawText(QPointF(r.left() + 14, r.top() + 19), name)
-            f.setPixelSize(12)
-            f.setWeight(QFont.Normal)
-            p.setFont(f)
+            text = ' = ' + info['bpm']
+            p.drawText(QPointF(x, y), text)
+            x += fm.horizontalAdvance(text)
+        artist = fm.elidedText(info.get('artist') or '', Qt.ElideRight, max(40.0, x1 - x - 24 * s))
+        p.setFont(f)
+        p.drawText(QPointF(x1 - fm.horizontalAdvance(artist), y), artist)
+
+    def _eighths(self):
+        return self.sheet['meter'] == 6
+
+    def paint_row(self, p, row):
+        s, y = self.s, row['staff']
+        bars = self.sheet['bars']
+        cells = [(k, *self.cells[k]) for k in row['cells']]
+        x0, x1 = row['x0'], cells[-1][1].right()
+        now = -1 if self.printing else self.where.get(self.cur, -1)
+        for k, r, cell in cells:
+            if k == now or (k == self.hover and not self.printing):
+                p.fillRect(r, QColor(NOW if k == now else HOVER))
+        ink = QColor(INK)
+        # the staff, clef, key signature and time signature
+        gaps = [(x0, x1)]
+        if cells[0][1].left() > self.meter_x + 60 * s:  # an ending that stands under the one before it
+            gaps = [(cells[0][1].left(), x1)]
+        lead = gaps[0][0] == x0
+        for a, b in gaps:
+            for i in range(5):
+                p.fillRect(QRectF(a, y + i * SPACE * s - 0.5 * s, b - a, max(0.8, s)), ink)
+            p.fillRect(QRectF(a, y, 1.2 * s, STAFF * s), ink)
+        p.setPen(ink)
+        if lead:
+            self._symbol(p, x0 + 7 * s, y + 3 * SPACE * s, _CLEF)
+            for i in range(abs(self.sign)):
+                at = (_SHARPS_AT if self.sign > 0 else _FLATS_AT)[i]
+                self._symbol(p, x0 + (35 + 8.5 * i) * s, y + at * SPACE * s, _SHARP if self.sign > 0 else _FLAT)
+            if row is self.rows[0]:
+                for at, n in ((1, self.sheet['meter']), (3, 8 if self._eighths() else 4)):
+                    self._symbol(p, self.meter_x + 3 * s, y + at * SPACE * s, ''.join(chr(0xe080 + int(c)) for c in str(n)))
             p.setPen(QColor(SOFT))
-            n = s['b'] - s['a']
-            p.drawText(QPointF(r.left() + 14, r.top() + 36), '%d bar%s' % (n, '' if n == 1 else 's'))
-        size = min(30.0, self.rh * 0.42)
-        colors = {id(c): s['color'] for s in self.blocks for run in s['runs'] for c in run}
-        bold = QFont(self.font())
-        bold.setPixelSize(11)
-        bold.setWeight(QFont.DemiBold)
-        f.setPixelSize(10)
-        f.setWeight(QFont.Normal)
-        playing = self.where.get(self.cur, -1)
-        for k, (r, cell) in enumerate(self.cells):
-            if not r.adjusted(-3, -BRACKET, 3, 3).intersects(clip):
-                continue
-            name = colors[id(cell)]
-            col = QColor(sections_mod.color_for(name) if name else SOFT)
-            b = self.sheet['bars'][cell['show']]
-            now = k == playing
-            ink, soft = QColor(BG if now else INK), QColor(BG if now else SOFT)
-            p.fillRect(r, col if now else QColor('#2a2624') if k == self.hover else QColor(CELL))
-            p.setPen(QPen(QColor(LINE), 1))
-            p.drawLine(r.bottomLeft(), r.bottomRight())
-            p.setPen(QPen(QColor(BAR_LINE), 2))
-            p.drawLine(r.topLeft(), r.bottomLeft())
-            p.drawLine(r.topRight(), r.bottomRight())
-            if cell['open']:
-                self._repeat_sign(p, r, True, ink)
-            if cell['close']:
-                self._repeat_sign(p, r, False, ink)
-            if cell['ending'] is not None:
-                self._bracket(p, r, cell, QColor(INK), bold)
-            lo, hi = r.left() + (18 if cell['open'] else 6), r.right() - (18 if cell['close'] else 6)
-            time_now = self._time_now(cell['group']) if cell['open'] else None
-            count = ('' if not cell['open'] else '%d of %d' % (time_now + 1, cell['times']) if time_now is not None
-                     else '%d×' % cell['times'])
-            p.setFont(bold)
-            wide = QFontMetricsF(bold).horizontalAdvance(count)
-            if count:
-                p.setPen(QColor(BG) if now else col)
-                p.drawText(QPointF(hi - wide, r.top() + 13), count)
+            p.setFont(_font(10 * s))
+            p.drawText(QPointF(x0, y - 8 * s), str(cells[0][2]['bars'][0] + 1))
+        if row['label']:
+            f = _font(15 * s, True)
+            box = row['label']
+            p.setPen(QPen(ink, 1.5 * s))
+            p.drawRect(box)
             p.setFont(f)
-            p.setPen(soft)
-            fm = QFontMetricsF(f)
-            numbers = [str(i + 1) for i in cell['bars']]
-            text = ', '.join(numbers)
-            if len(numbers) > 3 or fm.horizontalAdvance(text) > hi - lo - wide - 6:
-                text = '%s, %s … %s' % (*numbers[:2], numbers[-1]) if len(numbers) > 2 else ''
-                if not text or fm.horizontalAdvance(text) > hi - lo - wide - 6:
-                    text = numbers[0] + ' …'
-            p.drawText(QPointF(lo, r.top() + 12), text)
+            p.drawText(box, Qt.AlignCenter, QFontMetricsF(f).elidedText(row['name'], Qt.ElideRight, box.width() - 8 * s))
+        small = _font(10.5 * s)
+        for n, (k, r, cell) in enumerate(cells):
+            bar = bars[cell['show']]
+            first, last = self._inside(r, cell)
+            beat_x = lambda b: first + (last - first) * b / bar['beats']
+            p.setPen(ink)
+            if all(c in ('N', 'N.C.') for _, c in bar['chords']):
+                self._symbol(p, (first + last) / 2 - 6 * s, y + SPACE * s, _REST)
+            else:
+                for b in range(int(bar['beats'])):
+                    self._symbol(p, beat_x(b), y + 2 * SPACE * s, _SLASH)
+            for j, (at, label) in enumerate(bar['chords']):
+                end = beat_x(bar['chords'][j + 1][0]) - 5 * s if j + 1 < len(bar['chords']) else r.right() - 2 * s
+                p.setPen(ink)
+                self._chord(p, leadsheet.display(label, self.names, self.semis), beat_x(at), y - 13 * s, end - beat_x(at))
+            # the line after this bar
+            if cell['open']:
+                self._repeat_sign(p, r.left() if first > r.left() + 12 * s else r.left() - 16 * s, y, True)
+            if cell['close']:
+                self._repeat_sign(p, r.right(), y, False)
+            elif n == len(cells) - 1 and row.get('end') == 'final':
+                p.fillRect(QRectF(r.right() - 4 * s, y, 4 * s, STAFF * s), ink)
+                p.fillRect(QRectF(r.right() - 8 * s, y, 1.3 * s, STAFF * s), ink)
+            else:
+                p.fillRect(QRectF(r.right() - 1.2 * s, y, 1.2 * s, STAFF * s), ink)
+                if n == len(cells) - 1 and row.get('end'):
+                    p.fillRect(QRectF(r.right() - 5.5 * s, y, 1.2 * s, STAFF * s), ink)
+            if cell['ending'] is not None:
+                self._bracket(p, r, cell)
+            p.setFont(small)
+            fm = QFontMetricsF(small)
+            now_time = self._time_now(cell['group']) if cell['open'] and not self.printing else None
+            count = ('' if not cell['open'] else '%d of %d' % (now_time + 1, cell['times']) if now_time is not None
+                     else '%d×' % cell['times'] if cell['times'] > 2 else '')
+            if count:
+                p.setPen(QColor(RED))
+                p.drawText(QPointF(r.right() - 5 * s - fm.horizontalAdvance(count), r.top() + 9 * s), count)
             note = '  '.join(leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
             if note:
-                note = fm.elidedText(note, Qt.ElideRight, hi - lo)
-                p.drawText(QPointF((lo + hi - fm.horizontalAdvance(note)) / 2, r.bottom() - 4), note)
-            inner = QRectF(lo - 2, r.top() + 5, hi - lo + 4, r.height() - (12 if note else 2))
-            ch = b['chords']
-            for j, (at, label) in enumerate(ch):
-                end = ch[j + 1][0] if j + 1 < len(ch) else b['beats']
-                box = QRectF(inner.left() + inner.width() * at / b['beats'], inner.top(),
-                             inner.width() * (end - at) / b['beats'], inner.height())
-                text = leadsheet.display(label, self.names, self.semis)
-                self._chord(p, text, box, BG if now else SOFT if text == 'N.C.' else INK, size)
-        p.end()
+                p.setPen(QColor(SOFT))
+                room = r.right() - first - 3 * s
+                size = 10.5 * s
+                while self._text(None, 0, 0, [(note, 1.0)], size) > room and size > 7 * s:
+                    size *= 0.93
+                self._text(p, first, row['notes'] + 7 * s, [(note, 1.0)], size)
+        self._paint_words(p, row, cells)
+
+    def _paint_words(self, p, row, cells):
+        s = self.s
+        f = _font(13.5 * s)
+        fm = QFontMetricsF(f)
+        p.setFont(f)
+        playing = next((t for t in (self._time_now(c['group']) for _, _, c in cells if c['group'] is not None)
+                        if t is not None), None)
+        if self.printing:
+            playing = None
+        shown = row['verses']
+        if row['changing']:
+            shown = [v for v in shown if playing in v[1]] if playing is not None else shown[:1]
+        for label, passes, y, put in shown:
+            # while a repeat plays, the words of the other times step back
+            off = playing is not None and playing not in passes
+            p.setPen(QColor('#9a9a9a' if off else INK))
+            if label and put[0][0] == 0:
+                p.drawText(QPointF(put[0][1] - fm.horizontalAdvance(label) - 8 * s if put[0][1] - cells[0][1].left() < 12 * s
+                                   else cells[0][1].left() - fm.horizontalAdvance(label), y + 13 * s), label)
+            elif label:
+                p.drawText(QPointF(cells[0][1].left() - fm.horizontalAdvance(label), y + 13 * s), label)
+            for _, x, lines in put:
+                for i, line in enumerate(lines):
+                    p.drawText(QPointF(x, y + (13 + i * VERSE) * s), line)
+
+
+def _wrap(text, fm, room):
+    """Break text into lines that fit in room; a word is never broken."""
+    lines = []
+    for w in text.split():
+        if lines and fm.horizontalAdvance(lines[-1] + ' ' + w) <= room:
+            lines[-1] += ' ' + w
+        else:
+            lines.append(w)
+    return lines
+
+
+def write_pdf(path, view):
+    """The sheet as the window shows it, on A4 pages. -> True when it was saved."""
+    v = SheetView(printing=True)
+    v.compact, v.show_words, v.info = view.compact, view.show_words, view.info
+    v.set_sheet(view.sheet, view.names, view.semis, view.words)
+    high = WIDTH * A4
+    out = QPdfWriter(path)
+    out.setPageSize(QPageSize(QPageSize.A4))
+    out.setPageMargins(QMarginsF(0, 0, 0, 0))
+    out.setResolution(300)
+    out.setTitle(view.info.get('title') or 'Lead sheet')
+    out.setCreator('Tempo')
+    pages, start = [[]], 0.0
+    for row in v.rows:
+        if pages[-1] and row['bottom'] - start > high - 62:
+            pages.append([])
+            start = row['top'] - 60
+        pages[-1].append((row, start))
+    p = QPainter()
+    if not p.begin(out):
+        return False
+    for n, rows in enumerate(pages):
+        if n:
+            out.newPage()
+        p.resetTransform()
+        k = out.width() / WIDTH
+        p.scale(k, k)
+        if n == 0:
+            v.paint_title(p)
+        if len(pages) > 1:
+            p.setPen(QColor(SOFT))
+            p.setFont(_font(12))
+            p.drawText(QRectF(0, high - 44, WIDTH, 20), Qt.AlignCenter, '%d / %d' % (n + 1, len(pages)))
+        p.translate(0, -rows[0][1])
+        for row, _ in rows:
+            v.paint_row(p, row)
+    return p.end()
 
 
 def _times(passes):
@@ -368,7 +636,7 @@ class LeadSheetWindow(QWidget):
         self.setObjectName('root')
         self.setAttribute(Qt.WA_StyledBackground)
         self.setWindowTitle('Lead sheet')
-        self.setStyleSheet('QWidget#root { background: %s; }' % BG)
+        self.setStyleSheet('QWidget#root { background: %s; }' % '#151311')
         v = QVBoxLayout(self)
         v.setContentsMargins(14, 12, 6, 8)
         top = QHBoxLayout()
@@ -376,7 +644,13 @@ class LeadSheetWindow(QWidget):
         self.play_btn.setToolTip('Play / pause (Space)')
         self.play_btn.setMinimumWidth(64)
         top.addWidget(self.play_btn)
-        names = QVBoxLayout()
+        self.place = QLabel('', objectName='soft')
+        self.place.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # the first to give way in a small window
+        top.addSpacing(6)
+        top.addWidget(self.place, 1)
+        self.names_box = QWidget()  # only when there is no page with the title on it
+        names = QVBoxLayout(self.names_box)
+        names.setContentsMargins(0, 0, 0, 0)
         names.setSpacing(0)
         self.title = QLabel('')
         self.title.setStyleSheet('font-size: 20px; font-weight: 700;')
@@ -385,8 +659,7 @@ class LeadSheetWindow(QWidget):
         self.sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         names.addWidget(self.title)
         names.addWidget(self.sub)
-        top.addSpacing(6)
-        top.addLayout(names, 1)
+        top.addWidget(self.names_box, 1)
         self.meter = QComboBox()
         self.meter.setToolTip('How many beats each bar has')
         self.meter.activated.connect(lambda i: self.setting.emit('meter', self.meter.itemData(i)))
@@ -404,12 +677,20 @@ class LeadSheetWindow(QWidget):
         self.compact.setToolTip('Write bars that come back once, with repeat signs and 1st and 2nd endings')
         self.compact.toggled.connect(self._compact)
         t.addWidget(self.compact)
-        for label, ws in (('Beats per bar', (self.meter,)), ('Move bar lines', (self.earlier, self.later)),
+        self.words = QPushButton('Lyrics', checkable=True, checked=True)
+        self.words.setToolTip('Show the words under the bars')
+        self.words.toggled.connect(self._words)
+        t.addWidget(self.words)
+        for label, ws in (('Beats per bar', (self.meter,)), ('Bar lines', (self.earlier, self.later)),
                           ('Bars per row', (self.per_row,))):
-            t.addSpacing(8)
+            t.addSpacing(4)
             t.addWidget(QLabel(label, objectName='soft'))
             for w in ws:
                 t.addWidget(w)
+        t.addSpacing(4)
+        self.pdf = QPushButton('PDF…', clicked=self.save_pdf)
+        self.pdf.setToolTip('Save the lead sheet as a PDF and open it, to print it or give it to a student')
+        t.addWidget(self.pdf)
         top.addWidget(self.tools)
         v.addLayout(top)
         self.message = QLabel('', objectName='soft')
@@ -436,7 +717,9 @@ class LeadSheetWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setFrameShape(QScrollArea.NoFrame)
         self.scroll.setWidget(self.view)
+        self.scroll.setStyleSheet('QScrollArea { background: %s; border-radius: 8px; }' % DESK)
         self.view.row_changed.connect(self._follow)
+        self.view.now_changed.connect(self._place_text)
         v.addWidget(self.scroll, 1)
         self.hint = QLabel(HINT, objectName='soft')
         v.addWidget(self.hint)
@@ -452,6 +735,30 @@ class LeadSheetWindow(QWidget):
         self.hint.setText(HINT_COMPACT if on else HINT)
         self.setting.emit('compact', on)
         QTimer.singleShot(0, self.view.show_playing)  # once the scroll area knows the new height
+
+    def _words(self, on):
+        self.view.set_words(on)
+        self.setting.emit('words', on)
+        QTimer.singleShot(0, self.view.show_playing)
+
+    def _place_text(self, i):
+        n = len(self.view.sheet['bars']) if self.view.sheet else 0
+        self.place.setText('Bar %d of %d' % (i + 1, n) if i >= 0 else '%d bars' % n if n else '')
+
+    def save_pdf(self):
+        if not self.view.sheet:
+            return
+        name = re.sub(r'[\\/:*?"<>|]+', ' ', self.view.info.get('title') or 'Lead sheet').strip()
+        folder = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        path, _ = QFileDialog.getSaveFileName(self, 'Save lead sheet', os.path.join(folder, name + ' lead sheet.pdf'), 'PDF (*.pdf)')
+        if not path:
+            return
+        if not path.lower().endswith('.pdf'):
+            path += '.pdf'
+        if write_pdf(path, self.view):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        else:
+            QMessageBox.warning(self, 'Tempo', 'Could not save the PDF. Is the file open in another program?')
 
     def _follow(self, top, height):
         """Keep the row that is playing, and the next one, in view."""
@@ -477,10 +784,11 @@ class LeadSheetWindow(QWidget):
         """Show the message, the progress bar or the sheet."""
         self.message.setVisible(what is self.message)
         self.busy.setVisible(what is self.busy)
-        for w in (self.scroll, self.tools, self.hint):
+        for w in (self.scroll, self.tools, self.hint, self.place):
             w.setVisible(what is self.scroll)
+        self.names_box.setVisible(what is not self.scroll)
 
-    def show_sheet(self, sheet, auto_meter, mine, names, semis):
+    def show_sheet(self, sheet, auto_meter, mine, names, semis, words=None):
         keep = self.scroll.verticalScrollBar().value()
         self._show(self.scroll)
         for box, values, auto, chosen in ((self.meter, leadsheet.METERS, auto_meter, mine.get('meter')),
@@ -490,7 +798,9 @@ class LeadSheetWindow(QWidget):
             for n in values:
                 box.addItem(str(n), n)
             box.setCurrentIndex(max(0, box.findData(chosen or 0)))
-        self.view.set_sheet(sheet, names, semis)
+        self.view.set_sheet(sheet, names, semis, words)
+        self._place_text(-1)
+        self.words.setVisible(self.view.words is not None)  # only songs with timed lyrics
         self.scroll.verticalScrollBar().setValue(keep)
 
     def closeEvent(self, e):
