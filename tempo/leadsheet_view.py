@@ -12,6 +12,7 @@ from . import leadsheet
 
 DESK, PAPER, INK, SOFT = '#2b2725', '#ffffff', '#111111', '#6a6a6a'
 NOW, HOVER, RED = '#ffe45c', '#f1efe9', '#c8174a'
+DRAFT = '#767676'  # chords that may still change
 HINT = 'Click a bar to play from it. Double-click to change its chords. Right-click for more.'
 HINT_COMPACT = ('Click a bar to play from it. Double-click to change its chords every time it is played. '
                 'Right-click to choose which time to play.')
@@ -659,6 +660,111 @@ class SheetView(QWidget):
                     p.drawText(QPointF(x, y + (13 + i * VERSE) * s), line)
 
 
+class DraftView(SheetView):
+    """The whole song on one small page while its lead sheet is being made: the bars first, then the chords,
+    in grey because they may still change. Never needs scrolling."""
+    CHORD, STAVE, GAP = 27, 0.62, 13  # room for the chords; size of the staff; space under it
+    HEAD = 50   # room for the title
+    SMALLEST = 96.0  # width of a bar in the design
+
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.texts = []   # for every bar [(where in the bar, 0..1, chord), ...]
+        self.before = []  # the same for the draft before this one
+        self.at = 0       # the bars before this one show the new draft
+        self.known = 0    # bars that have been listened to
+        self.per_row = 0
+        self.page = QRectF()
+        self.timer = QTimer(self, interval=30, timeout=self._go_on)
+
+    def set_draft(self, sheet, names, semis, heard):
+        """sheet: from leadsheet.build(), or None. heard: how far Tempo has listened, in seconds."""
+        if not sheet or not sheet['bars']:
+            self.timer.stop()
+            self.sheet, self.texts, self.before = None, [], []
+            self.at = self.known = self.per_row = 0
+            self._arrange()
+            return
+        old, known = self.texts, self.known
+        self.sheet = sheet
+        self.texts = [[(b / bar['beats'], leadsheet.display(c, names, semis)) for b, c in bar['chords'] if c]
+                      for bar in sheet['bars']]
+        self.known = sum(b['end'] <= heard + 0.1 for b in sheet['bars'])
+        more = self.known > known
+        self.at = min(known, self.known) if more else 0  # new bars, or a better idea of all of them
+        self.before = old if abs(len(old) - len(self.texts)) < 4 else []
+        if more or self.before:
+            self.timer.start()
+        else:
+            self.at = self.known
+        self._arrange()
+
+    def _go_on(self):
+        """One step to the right: the chords come in like writing."""
+        self.at += max(1, round(self.known / 60))
+        if self.at >= self.known:
+            self.at = self.known
+            self.timer.stop()
+        self.update()
+
+    def _arrange(self):
+        """The number of bars in a row that makes them as large as possible."""
+        self.setMinimumHeight(0)
+        w, h, n = self.width() - 16.0, self.height() - 16.0, len(self.texts)
+        self.page = QRectF(8, 8, w, h)
+        if n and w > 0 and h > 0:
+            high = self.CHORD + STAFF * self.STAVE + self.GAP
+
+            def size(k):
+                return min((w - 40) / (k * self.SMALLEST), (h - 14) / (self.HEAD + -(-n // k) * high), 1.3)
+            unit = self.sheet['per_row'] if self.sheet['per_row'] in (3, 5, 6) else 4
+            best = max((unit * k for k in range(1, 9)), key=size)
+            if not self.per_row or size(best) > 1.08 * size(self.per_row):  # don't jump about for a few bars more
+                self.per_row = best
+            self.s = size(self.per_row)
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(e.rect(), QColor(DESK))
+        p.fillRect(self.page, QColor(PAPER))
+        s, page = self.s if self.texts else 1.0, self.page
+        f = _font(max(13, 24 * s), True)
+        p.setFont(f)
+        p.setPen(QColor(INK))
+        head = max(20.0, self.HEAD * s)
+        p.drawText(QRectF(page.left() + 20, page.top() + 4, page.width() - 40, head), Qt.AlignCenter,
+                   QFontMetricsF(f).elidedText(self.info.get('title') or '', Qt.ElideRight, page.width() - 40))
+        for i in range(len(self.texts)):
+            self._bar(p, i, page.top() + 4 + head)
+        p.end()
+
+    def _bar(self, p, i, top):
+        s, n = self.s, self.per_row
+        width = (self.page.width() - 40) / n
+        k = s * self.STAVE
+        x = self.page.left() + 20 + i % n * width
+        y = top + i // n * (self.CHORD + STAFF * self.STAVE + self.GAP) * s
+        staff, high = y + self.CHORD * s, STAFF * k
+        if i == self.at and self.timer.isActive():
+            p.fillRect(QRectF(x, y, width, self.CHORD * s + high + 3 * s), QColor(NOW))
+        known = i < self.known
+        line = QColor('#8a8a8a' if known else '#d0d0d0')
+        for q in range(5):
+            p.fillRect(QRectF(x, staff + q * SPACE * k - 0.4, width, 0.8), line)
+        for at in ([x, x + width] if i % n == 0 else [x + width]):
+            p.fillRect(QRectF(at - 0.5, staff, 1.0, high), line)
+        texts = self.texts[i] if i < self.at else self.before[i] if i < len(self.before) else []
+        p.setPen(QColor(DRAFT))
+        for j, (at, text) in enumerate(texts):
+            a = x + 4 * s + at * (width - 4 * s)
+            b = x + 4 * s + texts[j + 1][0] * (width - 4 * s) if j + 1 < len(texts) else x + width
+            self._chord(p, text, a, staff - 7 * s, b - a - 3 * s)
+
+
 def _wrap(text, fm, room):
     """Break text into lines that fit in room; a word is never broken."""
     lines = []
@@ -789,17 +895,23 @@ class LeadSheetWindow(QWidget):
         v.addWidget(self.message, 1)
         self.busy = QWidget()
         b = QVBoxLayout(self.busy)
-        b.setSpacing(10)
+        b.setContentsMargins(0, 4, 8, 4)
+        b.setSpacing(6)
         self.busy_text = QLabel('')
+        self.busy_left = QLabel('', objectName='soft')
         self.busy_bar = QProgressBar()
-        self.busy_bar.setFixedWidth(360)
         self.busy_bar.setRange(0, 1000)
         self.busy_bar.setFormat('%p%')
-        note = QLabel('This takes a minute or so the first time. You can keep playing.', objectName='soft')
-        b.addStretch(1)
-        for x in (self.busy_text, self.busy_bar, note):
-            b.addWidget(x, 0, Qt.AlignCenter)
-        b.addStretch(1)
+        line = QHBoxLayout()
+        line.addWidget(self.busy_text, 1)
+        line.addWidget(self.busy_left)
+        b.addLayout(line)
+        b.addWidget(self.busy_bar)
+        note = QLabel('Grey chords are a first guess and may still change. You can keep playing.', objectName='soft')
+        note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        b.addWidget(note)
+        self.draft = DraftView()
+        b.addWidget(self.draft, 1)
         v.addWidget(self.busy, 1)
         self.view = SheetView()
         self.scroll = QScrollArea()
@@ -862,13 +974,18 @@ class LeadSheetWindow(QWidget):
         self._show(self.message)
         self.view.set_sheet(None, self.view.names, 0)
 
-    def show_progress(self, done, text):
-        """While the lead sheet is being made. done: 0..1."""
+    def show_progress(self, done, text, left=''):
+        """While the lead sheet is being made. done: 0..1. left: how long it still takes, in words."""
         self.busy_text.setText(text)
+        self.busy_left.setText(left)
         self.busy_bar.setValue(int(1000 * min(1.0, max(0.0, done))))
         if self.busy.isHidden():
             self._show(self.busy)
             self.view.set_sheet(None, self.view.names, 0)
+
+    def show_draft(self, sheet, names=None, semis=0, heard=0.0):
+        """The unfinished lead sheet under the progress bar; None for an empty page."""
+        self.draft.set_draft(sheet, names, semis, heard)
 
     def _show(self, what):
         """Show the message, the progress bar or the sheet."""
@@ -877,6 +994,8 @@ class LeadSheetWindow(QWidget):
         for w in (self.scroll, self.tools, self.hint, self.place):
             w.setVisible(what is self.scroll)
         self.names_box.setVisible(what is not self.scroll)
+        if what is not self.busy:
+            self.draft.set_draft(None, None, 0, 0.0)
 
     def show_sheet(self, sheet, auto_meter, mine, names, semis, words=None):
         keep = self.scroll.verticalScrollBar().value()

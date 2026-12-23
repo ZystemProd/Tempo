@@ -191,8 +191,9 @@ def _network(X, w):
     return np.hstack([_softmax(p) for p in np.split(y, _HEADS[:-1], axis=1)])
 
 
-def probabilities(mono, models=5):
-    """mono: float32 at 22050 Hz -> (frames, 100): how likely each triad, bass note and extension is."""
+def probabilities(mono, models=5, heard=None):
+    """mono: float32 at 22050 Hz -> (frames, 100): how likely each triad, bass note and extension is.
+    heard: called with the answer so far after every model but the last."""
     progress.step('chords', 1 + 3 * models)
     X = cqt(mono, tuning(mono))
     progress.tick()
@@ -202,6 +203,8 @@ def probabilities(mono, models=5):
             pre = '%d.' % i
             w = {k[len(pre):]: f[k].astype(np.float32) for k in f.files if k.startswith(pre)}
             total = total + _network(X, w)
+            if heard and i + 1 < models:
+                heard(total / (i + 1))
     return total / models
 
 
@@ -292,6 +295,14 @@ def beat_scores(P, beats, P2=None):
         scores2 = (cum[1:] - cum[:-1])[:, cols2] * (SR / HOP / FPS2)  # as many frames as the first
         scores = (1 - SHARE2) * scores + SHARE2 * scores2
     return names, scores
+
+
+def quick(P2, beats, penalties):
+    """A first idea of the chord in every beat from the second network alone: major, minor or none."""
+    names = ['%s:%s' % (r, q) for r in ROOTS for q in ('maj', 'min')] + ['N']
+    cum = np.vstack([np.zeros(25), np.cumsum(np.log(np.maximum(P2, 1e-5)), axis=0, dtype=np.float64)])
+    at = np.clip(np.round(np.asarray(beats) * FPS2).astype(int), 0, len(P2))
+    return [names[c] for c in decode((cum[at[1:]] - cum[at[:-1]]) * (SR / HOP / FPS2), penalties)]
 
 
 def decode(scores, penalties):

@@ -79,7 +79,8 @@ Player (double-click a song)
     disconnected, it pauses and moves to the new one by itself.
   - "Lead sheet" opens a window with the bars and chords of every section,
     following the music. The first time it listens to the song for about a
-    minute. Without timed lyrics it finds and names the sections (Verse 1,
+    minute, and shows the sheet being made: grey chords are a first guess.
+    Without timed lyrics it finds and names the sections (Verse 1,
     Chorus, ...) from the sound; some names and borders will be wrong.
     Click a bar to play from it, double-click to change its chords,
     right-click to rename or move sections. If the bars are wrong, change

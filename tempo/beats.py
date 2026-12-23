@@ -119,8 +119,9 @@ def _network(S, w):
     return np.c_[y[:, 0] + y[:, 1], y[:, 1]]
 
 
-def activations(mono):
-    """mono: float32 at 22050 Hz -> (frames, 2): log odds of a beat and of the start of a bar."""
+def activations(mono, heard=None):
+    """mono: float32 at 22050 Hz -> (frames, 2): log odds of a beat and of the start of a bar.
+    heard: called with what is known so far, from the start of the song, after every piece."""
     S = spectrogram(mono)
     n, size, edge = len(S), 1500, 6
     with np.load(WEIGHTS) as f:
@@ -133,9 +134,12 @@ def activations(mono):
     part = lambda a, b: _network(np.pad(S[max(a, 0):min(b, n)], ((max(0, -a), max(0, b - n)), (0, 0))), w)
     out = np.empty((n, 2), dtype=np.float32)
     with ThreadPoolExecutor(max(1, min(3, (os.cpu_count() or 2) // 2))) as pool:
-        found = list(pool.map(part, starts, ends))
-    for a, b, y in reversed(list(zip(starts, ends, found))):
-        out[a + edge:b - edge] = y[edge:-edge]
+        done = 0
+        for a, b, y in zip(starts, ends, pool.map(part, starts, ends)):
+            out[done:b - edge] = y[done - a:-edge]  # where two pieces overlap, the first one counts
+            done = b - edge
+            if heard:
+                heard(out[:done])
     return out
 
 
@@ -205,17 +209,48 @@ def follow(beat, down, meter, tau, short_bar=9.0, drift=60.0):
 
 
 
+def _likely_tempos(act):
+    """One song keeps to one kind of beat, so each run only allows tempos close to each other. The beats
+    alone show which tempos are worth a full search: they come first."""
+    ranges = [np.arange(round(60 * FPS / (1.4 * slow)), round(60 * FPS / slow) + 1)
+              for slow in (50, 60, 72, 86, 103, 124, 148, 170)]
+    even = np.zeros(len(act))
+    return sorted(ranges, key=lambda tau: -follow(act[:, 0], even, 1, tau)[0])
+
+
+class Sketch:
+    """A quick version of track() for a song of which more and more is known. The first minute decides the
+    tempo and the beats per bar; after that only the new part is searched."""
+    SURE = 50 * FPS  # the pieces from activations() are half a minute
+
+    def __init__(self):
+        self.frames, self.place = np.zeros(0, int), np.zeros(0, int)
+        self.meter = self.tau = None
+        self.done = 0
+
+    def add(self, act, change):
+        """act: activations() from the start of the song to where it is known. -> the same as track()"""
+        down = np.clip(act[:, 1], -5, 5) + change
+        if self.done < self.SURE:
+            self.tau = _likely_tempos(act)[0]
+            tried = [follow(act[:, 0], down, m, self.tau) + (m,) for m in (4, 3, 6)]
+            _, self.frames, self.place, self.meter = max(tried, key=lambda x: x[0])
+        else:  # go on from a bar line some seconds back: the end of the last part was less certain
+            back = self.frames[(self.place == 0) & (self.frames <= self.done - 8 * FPS)]
+            a = max(0, int(back[-1]) - 2) if len(back) else 0
+            _, frames, place = follow(act[a:, 0], down[a:], self.meter, self.tau)
+            keep = self.frames < a + (frames[0] if len(frames) else 0) - self.tau[0] // 2
+            self.frames, self.place = np.r_[self.frames[keep], frames + a], np.r_[self.place[keep], place]
+        self.done = len(act)
+        return self.frames / float(FPS), self.meter, np.flatnonzero(self.place == 0)
+
+
 def track(act, change=None):
     """act: activations(). change: (frames,), extra evidence for the start of a bar, e.g. chord changes.
     -> (beat times, beats per bar, indexes of the beats that start a bar)."""
     down = act[:, 1] if change is None else np.clip(act[:, 1], -5, 5) + change
-    # One song keeps to one kind of beat, so each run only allows tempos close to each other. The beats
-    # alone show which tempos are worth a full search.
-    ranges = [np.arange(round(60 * FPS / (1.4 * slow)), round(60 * FPS / slow) + 1)
-              for slow in (50, 60, 72, 86, 103, 124, 148, 170)]
-    even = np.zeros(len(act))
     progress.step('bars', 10)
-    ranges.sort(key=lambda tau: -follow(act[:, 0], even, 1, tau)[0])
+    ranges = _likely_tempos(act)
     progress.tick()
     found = []
     for tau in ranges[:3]:
