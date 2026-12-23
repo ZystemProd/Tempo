@@ -2374,10 +2374,10 @@ class MainWindow(QMainWindow):
             took = self.analyzer.took.pop(sid, None)
             if took and s['duration']:  # for the time left of the next song
                 self.settings.setValue('sheet_speed_split' if took[1] else 'sheet_speed', took[0] / s['duration'])
-        if 'sheet' not in res and old.get('sheet'):
-            res = dict(res, sheet=old['sheet'])
+        if 'sheet' not in res and old.get('sheet'):  # its tempo and beats go with the lead sheet
+            res = dict(res, **{k: old[k] for k in ('sheet', 'bpm', 'beats', 'downbeat') if k in old})
         fields = {'analysis': json.dumps(res)}
-        if not s['bpm'] and res.get('bpm'):
+        if res.get('bpm') and (not s['bpm'] or s['bpm'] == old.get('bpm')):  # not a tempo you typed yourself
             fields['bpm'] = res['bpm']
         if not (s['key'] or '').strip() and res.get('key'):
             fields['key'] = res['key']
