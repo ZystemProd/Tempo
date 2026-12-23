@@ -544,10 +544,10 @@ def build(sheet, sections, source, mine, duration):
     return out
 
 
-def words_in_bars(lines, offset, bars):
-    """Timed lyrics divided over the bars: -> for every bar None or (beat, text).
+def timed_words(lines, offset, bars):
+    """Timed lyrics divided over the bars: -> for every bar a list of (beat, word).
     Only the start of a line is known, so the time of each word in it is worked out from the length of the line."""
-    out = [None] * len(bars)
+    out = [[] for _ in bars]
     if not bars:
         return out
     starts = [b['t'] for b in bars]
@@ -568,12 +568,14 @@ def words_in_bars(lines, offset, bars):
             done += len(w) + 1
             i = max(0, bisect.bisect_right(starts, at + 0.02) - 1)
             b = bars[i]
-            if out[i]:
-                out[i] = (out[i][0], out[i][1] + ' ' + w)
-            else:
-                beat = b['beats'] * (at - b['t']) / (b['end'] - b['t'])
-                out[i] = (min(b['beats'] - 1.0, max(0.0, beat)), w)
+            beat = b['beats'] * (at - b['t']) / (b['end'] - b['t'])
+            out[i].append((min(b['beats'] - 1.0, max(0.0, beat)), w))
     return out
+
+
+def words_in_bars(timed):
+    """The words of each bar as one text: -> for every bar None or (beat, text). timed: from timed_words()."""
+    return [(words[0][0], ' '.join(w for _, w in words)) if words else None for words in timed]
 
 
 # ---------------------------------------------------------------- compact: repeat signs, endings and jumps

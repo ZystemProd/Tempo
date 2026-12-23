@@ -1,6 +1,6 @@
 # Tempo
 
-A practice player and song library for musicians. Slow songs down or speed them up without changing the pitch (Rubber Band R3 engine), loop passages, transpose, follow along with synced lyrics, see a lead sheet with the chords of every bar, and split songs into instruments.
+A practice player and song library for musicians. Slow songs down or speed them up without changing the pitch (Rubber Band R3 engine), loop passages, transpose, follow along with synced lyrics, see a lead sheet with the chords of every bar (and save it as PDF or MusicXML), and split songs into instruments.
 
 Works on Windows and Mac.
 

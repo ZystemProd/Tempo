@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import xml.dom.minidom
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = tempfile.mkdtemp()
@@ -97,6 +98,13 @@ for compact in (False, True):
     assert set(sheet.view.where) == set(range(len(w.sheet['bars']))), 'bars are missing from the sheet'
 pdf = os.path.join(WORK, 'check.pdf')
 assert leadsheet_view.write_pdf(pdf, sheet.view) and os.path.getsize(pdf) > 1000
+for compact in (False, True):
+    sheet.compact.setChecked(compact)
+    xml_file = os.path.join(WORK, 'check.musicxml')
+    assert leadsheet_view.write_musicxml(xml_file, sheet.view)
+    score = xml.dom.minidom.parse(xml_file)
+    assert len(score.getElementsByTagName('measure')) == len(sheet.view.cells), 'bars are missing from the MusicXML file'
+    assert score.getElementsByTagName('harmony'), 'no chords in the MusicXML file'
 print('lead sheet: %d bars in %d rows' % (len(w.sheet['bars']), len(sheet.view.rows)))
 
 # make it again: without, and then with, the user's corrections. Nothing the user did may get lost
