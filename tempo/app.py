@@ -1821,9 +1821,7 @@ class MainWindow(QMainWindow):
 
         def work():
             try:
-                rel = updater.latest_release()
-                if updater.is_newer(rel.get('tag_name', '')):
-                    rel['_plan'] = updater.plan(rel)
+                rel = updater.find_update()
                 self.bus.update_info.emit(rel, '', manual)
             except Exception as e:
                 self.bus.update_info.emit(None, str(e) or type(e).__name__, manual)
@@ -1841,6 +1839,11 @@ class MainWindow(QMainWindow):
             if manual:
                 QMessageBox.information(self, 'Updates', 'You have the latest version (%s).' % __version__)
             return
+        if not rel.get('_plan'):
+            if manual:
+                QMessageBox.information(self, 'Updates', 'Tempo %s is out, but it is not available for this type of '
+                                        'computer yet. You can keep using %s.' % (tag.lstrip('v'), __version__))
+            return
         self.update_rel = rel
         self.upd_btn.setText('Update available')
         self.upd_btn.setStyleSheet('background: %s; border-color: %s; color: white;' % (ACC, ACC))
@@ -1850,7 +1853,7 @@ class MainWindow(QMainWindow):
 
     def _offer_update(self, rel):
         tag = rel.get('tag_name', '').lstrip('v')
-        kind = rel.get('_plan') or updater.plan(rel)
+        kind = rel['_plan']
         notes = (rel.get('body') or '').strip()
         if len(notes) > 700:
             notes = notes[:700] + '…'

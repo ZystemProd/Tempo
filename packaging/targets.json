@@ -1,0 +1,17 @@
+{
+  "build": ["mac-intel"],
+  "available": {
+    "windows": {
+      "app": {"os": "windows-latest", "asset": "Tempo-Windows.zip"},
+      "splitter": {"os": "windows-latest", "asset": "Tempo-Splitter-Windows.zip", "exe": "dist/TempoSplitter/TempoSplitter.exe", "flags": "--noconsole"}
+    },
+    "mac-apple-silicon": {
+      "app": {"os": "macos-latest", "asset": "Tempo-Mac.zip"},
+      "splitter": {"os": "macos-latest", "asset": "Tempo-Splitter-Mac.zip", "exe": "dist/TempoSplitter/TempoSplitter"}
+    },
+    "mac-intel": {
+      "app": {"os": "macos-15-intel", "asset": "Tempo-Mac-Intel.zip"},
+      "splitter": {"os": "macos-15-intel", "asset": "Tempo-Splitter-Mac-Intel.zip", "exe": "dist/TempoSplitter/TempoSplitter", "constraints": "constraints-mac-intel.txt"}
+    }
+  }
+}

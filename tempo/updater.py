@@ -64,6 +64,35 @@ def latest_release():
         raise
 
 
+def releases():
+    """Published releases, newest version first."""
+    with _open('https://api.github.com/repos/%s/releases?per_page=100' % REPO, 'application/vnd.github+json') as r:
+        rels = json.loads(r.read().decode('utf-8'))
+    rels = [r for r in rels if not r.get('draft') and not r.get('prerelease')]
+    return sorted(rels, key=lambda r: version_tuple(r.get('tag_name', '')), reverse=True)
+
+
+def find_update():
+    """The newest release this computer can install, with the way to install it in '_plan'.
+    Not every release is built for every computer. When there is nothing to install, the latest
+    release is returned without '_plan'."""
+    latest = latest_release()
+    if not is_newer(latest.get('tag_name', '')):
+        return latest
+    kind = plan(latest)
+    if kind:
+        return dict(latest, _plan=kind)
+    for rel in releases():
+        if not is_newer(rel.get('tag_name', '')):
+            break
+        if rel.get('tag_name') == latest.get('tag_name'):
+            continue
+        kind = plan(rel)
+        if kind:
+            return dict(rel, _plan=kind)
+    return latest
+
+
 def _asset(rel, name):
     for a in rel.get('assets', []):
         if a.get('name') == name:
@@ -93,11 +122,13 @@ def runtime():
 
 
 def plan(rel):
-    """'source', 'code' (quick, code only) or 'full' (whole app)."""
+    """'source', 'code' (quick, code only), 'full' (whole app), or None when the release has
+    nothing for this computer."""
     if not FROZEN:
         return 'source'
     url = _asset(rel, 'Tempo-update.json')
     mine = runtime()
+    full = 'full' if _asset(rel, app_asset_name()) else None
     if url and mine and _asset(rel, 'Tempo-code.zip'):
         try:
             with _open(url) as r:
@@ -105,8 +136,9 @@ def plan(rel):
             if info.get('runtime') == mine:
                 return 'code'
         except Exception:
-            pass
-    return 'full'
+            if not full:  # a failed check, which is not the same as having nothing to install
+                raise
+    return full
 
 
 def size_of(rel, kind):

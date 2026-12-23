@@ -19,7 +19,8 @@ _NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
 FROZEN = updater.FROZEN
 SIZE_HINT = 'about 200–300 MB'
 # Oldest splitter add-on this app is fully happy with. Raise it only when stems_worker changes,
-# so people aren't asked to download 200 MB with every release.
+# so people aren't asked to download 200 MB with every release. The release that raises it must be
+# built for every computer (packaging/targets.json), or the others lose their splitter.
 ADDON_VERSION = '1.4.0'
 
 
@@ -71,7 +72,19 @@ def command(data_dir, args):
 
 
 def _release():
-    """The release matching this version (so the add-on fits the app), else the latest."""
+    """The release matching this version (so the add-on fits the app), else the latest. If it was
+    not built for this computer: the newest earlier release that was."""
+    rel = _matching_release()
+    if updater._asset(rel, asset_name()):
+        return rel
+    mine, oldest = updater.version_tuple(__version__), updater.version_tuple(ADDON_VERSION)
+    for r in updater.releases():
+        if oldest <= updater.version_tuple(r.get('tag_name', '')) <= mine and updater._asset(r, asset_name()):
+            return r
+    return rel
+
+
+def _matching_release():
     import json
     try:
         with updater._open('https://api.github.com/repos/%s/releases/tags/v%s' % (updater.REPO, __version__),
