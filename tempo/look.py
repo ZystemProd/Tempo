@@ -110,6 +110,17 @@ def make_icon(kind, color, size=48):
             p.setBrush(QColor(col))
             y = s * (0.16 + i * 0.27)
             p.drawRoundedRect(QRectF(s * 0.10, y, s * w, s * 0.17), s * 0.08, s * 0.08)
+    elif kind == 'fit':  # an arrow from edge to edge: the whole song again
+        pen = QPen(c, s * 0.09)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        for d in (-1, 1):
+            edge, tip = s * (0.5 + 0.42 * d), s * (0.5 + 0.27 * d)
+            p.drawLine(QPointF(edge, s * 0.22), QPointF(edge, s * 0.78))
+            p.drawLine(QPointF(s * 0.5, s * 0.5), QPointF(tip, s * 0.5))
+            p.drawPolyline(QPolygonF([QPointF(tip - d * s * 0.14, s * 0.36), QPointF(tip, s * 0.5),
+                                      QPointF(tip - d * s * 0.14, s * 0.64)]))
     else:  # 'back' / 'fwd': circular arrow with a 5 inside
         back = kind == 'back'
         pen = QPen(c, s * 0.075)

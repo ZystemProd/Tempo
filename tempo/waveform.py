@@ -3,16 +3,16 @@ import math
 import sys
 
 import numpy as np
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from . import sections as sections_mod
-from .look import INK, LINE, LOOP, SOFT, fmt
+from .look import INK, LINE, LOOP, SOFT, fmt, make_icon
 
 COLS = 1600  # columns the whole song is drawn from
 BUTTON_QSS = f"""
-QPushButton {{ background: #2a2624; border: 1px solid {LINE}; border-radius: 6px; padding: 0 7px; min-height: 0; font-size: 11px; font-weight: 600; }}
+QPushButton {{ background: #2a2624; border: 1px solid {LINE}; border-radius: 6px; padding: 0; min-height: 0; font-size: 11px; font-weight: 600; }}
 QPushButton:hover {{ background: #3a3532; border-color: #5a534c; }}
 QPushButton:disabled {{ background: #211e1c; color: #5a534c; }}
 """
@@ -57,7 +57,7 @@ class Waveform(QWidget):
         self.view = (0.0, 0.0)
         self._goal = self.view  # where the view is moving to
         self._away = False  # the user looks at another part than the one that plays
-        self._grab = None  # dragging the strip at the bottom: seconds from the mouse to the start of the view
+        self._grab = None  # dragging the frame at the bottom: ('move', 'left' or 'right', seconds the mouse is past it)
         self._glide = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=180)
         self._glide.valueChanged.connect(self._gliding)
         self._edge = QTimer(self, interval=30, timeout=self._drag_on)  # dragging past the left or right edge
@@ -75,11 +75,12 @@ class Waveform(QWidget):
         self._hover_sec = -1  # section under the mouse in the marker strip
         self._hover_find = False
         self.setToolTip(self.TIP)
-        self.loop_btn, self.whole_btn, self.out_btn, self.in_btn = self.buttons = [
-            self._button(*x) for x in (('Zoom to loop', 'Show the loop as large as possible', self.zoom_loop),
-                                       ('Reset zoom', 'Show the whole song again', self.zoom_reset),
-                                       ('−', 'Zoom out', lambda: self.zoom(0.5, smooth=True)),
-                                       ('+', 'Zoom in', lambda: self.zoom(2, smooth=True)))]
+        self.whole_btn = self._button('', 'Reset zoom: show the whole song', self.zoom_reset)
+        self.whole_btn.setIcon(make_icon('fit', INK, 16))
+        self.whole_btn.setIconSize(QSize(14, 14))
+        self.whole_btn.setAccessibleName('Reset zoom')
+        self.out_btn = self._button('−', 'Zoom out', lambda: self.zoom(0.5, smooth=True))
+        self.in_btn = self._button('+', 'Zoom in', lambda: self.zoom(2, smooth=True))
         self._place_buttons()
 
     def _button(self, text, tip, fn):
@@ -92,18 +93,15 @@ class Waveform(QWidget):
 
     def _place_buttons(self):
         """The buttons at the bottom right. + and − never move, so they can be clicked again and again."""
-        a, b, _ = self.loop
-        zoomed = self._goal[1] < self.dur
+        zoomed = self._goal[1] < self.dur or self._grab is not None
         self.in_btn.setEnabled(self._goal[1] > self._closest() + 1e-6)
         self.out_btn.setEnabled(zoomed)
         x = self.width()
-        for btn, on in ((self.in_btn, self.dur), (self.out_btn, self.dur), (self.whole_btn, zoomed),
-                        (self.loop_btn, self.dur and a is not None and b is not None)):
+        for btn, on in ((self.in_btn, self.dur), (self.out_btn, self.dur), (self.whole_btn, zoomed)):
             btn.setVisible(bool(on))
             if on:
-                w = 24 if len(btn.text()) == 1 else btn.sizeHint().width()
-                x -= w + 3
-                btn.setGeometry(x, self.height() - 20, w, 18)
+                x -= 27
+                btn.setGeometry(x, self.height() - 20, 24, 18)
         self._free = x - 4  # up to here the bottom row is free
 
     def resizeEvent(self, e):
@@ -131,7 +129,7 @@ class Waveform(QWidget):
         return min(self.CLOSEST, self.dur)
 
     def _zoomed(self):
-        return self.view[1] < self.dur
+        return self.view[1] < self.dur or self._grab is not None  # the strip stays while its frame is dragged
 
     def _show(self, view, smooth=False):
         """Show this part of the song, or the nearest that is allowed."""
@@ -179,12 +177,6 @@ class Waveform(QWidget):
     def zoom_reset(self):
         self._look((0.0, self.dur), True)
 
-    def zoom_loop(self):
-        a, b, _ = self.loop
-        if a is not None and b is not None:
-            span = max(self._closest(), 1.08 * (b - a))
-            self._look(((a + b - span) / 2, span), True)
-
     def follow(self):
         """Go back to the playhead if the user was looking somewhere else."""
         self._away = False
@@ -231,6 +223,27 @@ class Waveform(QWidget):
 
     def _overview_x(self, t):
         return t / self.dur * max(1, self._free)
+
+    def _frame_edge(self, x):
+        """'left' or 'right' when x is on that edge of the frame in the strip, else ''."""
+        a, b = self._overview_x(self._goal[0]), self._overview_x(sum(self._goal))
+        inside = min(5, (b - a) / 4)  # keep room to grab the middle of a narrow frame
+        if a - 6 <= x <= a + inside:
+            return 'left'
+        return 'right' if b - inside <= x <= b + 6 else ''
+
+    def _drag_frame(self, t):
+        """The mouse drags the frame, or one of its edges, to second t. The other edge stays where it is."""
+        what, past = self._grab
+        a, span = self._goal
+        t, b = t - past, a + span
+        if what == 'left':
+            t = max(0.0, min(b - self._closest(), t))
+            self._look((t, b - t))
+        elif what == 'right':
+            self._look((a, max(self._closest(), min(self.dur - a, t - a))))
+        else:
+            self._look((t, span))
 
     def _drop_drag(self):
         self.drag = self._sdrag = self._grab = None
@@ -320,7 +333,6 @@ class Waveform(QWidget):
 
     def set_loop(self, a, b, on):
         self.loop = (a, b, on)
-        self._place_buttons()
         self.update()
 
     def set_sections(self, items, source=''):
@@ -353,9 +365,12 @@ class Waveform(QWidget):
         x, y = e.position().x(), e.position().y()
         if self._in_overview(y):
             if x <= self._free:
-                t, (a, span) = self._overview_t(x), self.view
-                self._grab = t - a if a <= t <= a + span else span / 2
-                self._look((t - self._grab, span), True)
+                t, (a, span), edge = self._overview_t(x), self._goal, self._frame_edge(x)
+                if edge:
+                    self._grab = (edge, t - (a if edge == 'left' else a + span))
+                else:
+                    self._grab = ('move', t - a if a <= t <= a + span else span / 2)
+                    self._look((t - self._grab[1], span), True)
             return
         if y < self.STRIP and not self.sections:
             if self._find_rect and self._find_rect.contains(e.position()) and not self.finding:
@@ -388,8 +403,11 @@ class Waveform(QWidget):
     def mouseMoveEvent(self, e):
         x, y = e.position().x(), e.position().y()
         if self._grab is not None:
-            self._look((self._overview_t(x) - self._grab, self.view[1]))
+            self._drag_frame(self._overview_t(x))
             return
+        if not (self._sdrag or self.drag):
+            on_edge = self._in_overview(y) and self._frame_edge(x)
+            self.setCursor(Qt.SizeHorCursor if on_edge else Qt.PointingHandCursor)
         if not self.dur or (self._in_overview(y) and not (self._sdrag or self.drag)):
             self._set_hover(None, -1, False)
         elif self._sdrag or self.drag:
@@ -425,7 +443,8 @@ class Waveform(QWidget):
             self.setToolTip('Find the song\'s sections (verse, chorus, ...) by listening to the music.'
                             '\nSongs with timed lyrics get them automatically.')
         elif self._in_overview(y):
-            self.setToolTip('The whole song. Click or drag to look at another part.')
+            self.setToolTip('The whole song. Click or drag to look at another part. '
+                            'Drag an edge of the frame to zoom.')
         else:
             self.setToolTip(self.TIP)
 
@@ -433,6 +452,8 @@ class Waveform(QWidget):
         self._edge.stop()
         if self._grab is not None:
             self._grab = None
+            self._place_buttons()  # the strip goes away if the whole song is in view now
+            self.update()
             return
         if self._sdrag:
             d, self._sdrag = self._sdrag, None
@@ -650,5 +671,9 @@ class Waveform(QWidget):
         p.setPen(QPen(QColor(INK), 1))
         p.setBrush(QColor(255, 255, 255, 28))
         p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(INK))
+        for edge in (r.left(), r.right()):  # handles
+            p.drawRoundedRect(QRectF(min(max(0, edge - 2), W - 4), y + 3, 4, H - 6), 2, 2)
         p.setRenderHint(QPainter.Antialiasing, False)
         p.fillRect(QRectF(at(self.pos) - 1, y, 2, H), QColor('#ff4d6d'))

@@ -323,7 +323,7 @@ def scroll(dx, dy, keys=Qt.NoModifier, x=0):
 
 W = wave.width()
 assert seen() == (0, 60) and len(wave.peaks) == 12800
-assert wave.whole_btn.isHidden() and wave.loop_btn.isHidden() and not wave.out_btn.isEnabled()
+assert wave.whole_btn.isHidden() and not wave.out_btn.isEnabled()
 scroll(0, 120, Qt.ControlModifier, W / 2)
 assert near(wave.view[1], 48) and near(wave.view[0] + wave.view[1] / 2, 30), 'the place under the mouse moved'
 for _ in range(20):
@@ -354,8 +354,20 @@ w.seek(50)
 w._tick()
 until(lambda: near(wave.view[0], 49.36))
 w.set_loop(10, 30, True)
-wave.loop_btn.click()
+wave.zoom(8 / 21.6)
+p.seek(15)  # the loop fits, so all of it comes into view
 until(lambda: near(wave.view[1], 21.6) and near(wave.view[0], 9.2))
+at = lambda t: t / 60 * wave._free
+low = wave.height() - 8
+drag(at(9.2), at(20), low)  # an edge of the frame in the strip: the other edge stays
+assert near(wave.view[0], 20) and near(sum(wave.view), 30.8), seen()
+drag(at(30.8), at(5), low)
+assert near(wave.view[0], 20) and near(wave.view[1], 8), 'the frame got too small'
+mouse(QEvent.MouseButtonPress, at(20), low)
+mouse(QEvent.MouseMove, at(-5), low)
+mouse(QEvent.MouseMove, at(6.4), low)
+mouse(QEvent.MouseButtonRelease, at(6.4), low)
+assert near(wave.view[0], 6.4) and near(sum(wave.view), 28), seen()
 w._keep_settings = True
 open_song(third)  # what happens after splitting: the view stays
 assert near(wave.view[1], 21.6)
@@ -363,7 +375,7 @@ mouse(QEvent.MouseButtonPress, W / 2)  # a loop that goes on past the edge
 mouse(QEvent.MouseMove, W + 80)
 until(lambda: wave.view[0] + wave.view[1] > 40)
 mouse(QEvent.MouseButtonRelease, W + 80)
-assert near(w.loop_a, 20) and w.loop_b > 40, (w.loop_a, w.loop_b)
+assert near(w.loop_a, 17.2) and w.loop_b > 40, (w.loop_a, w.loop_b)
 wave.whole_btn.click()
 until(lambda: seen() == (0, 60))
 at = QPointF(W / 2, 60)
