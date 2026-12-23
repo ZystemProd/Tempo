@@ -2035,6 +2035,7 @@ class MainWindow(QMainWindow):
             return
         if not self.sheet_win:
             w = self.sheet_win = LeadSheetWindow(self)
+            w.compact.setChecked(self.settings.value('sheet_compact', 'false') in (True, 'true'))
             w.play_btn.clicked.connect(self.toggle)
             w.setting.connect(self._sheet_setting)
             w.view.bar_clicked.connect(self._sheet_play)
@@ -2117,6 +2118,9 @@ class MainWindow(QMainWindow):
         self._refresh_sheet()
 
     def _sheet_setting(self, name, value):
+        if name == 'compact':  # how you like to read, so the same for all songs
+            self.settings.setValue('sheet_compact', 'true' if value else 'false')
+            return
         if not self.song or not self.sheet:
             return
         if name == 'shift':
@@ -2145,7 +2149,9 @@ class MainWindow(QMainWindow):
         names = leadsheet.note_names(self.song['key'], self.whole)
         bar = self.sheet['bars'][i]
         old = '  '.join(leadsheet.display(c, names, self.whole) for _, c in bar['chords'])
-        same = self._sheet_same_bars(i)
+        here = self.sheet_win.view.same_place(i)  # compact: every time this written bar is played
+        same = {k: self._sheet_same_bars(k) for k in here}
+        others = {x for k in here for x in same[k]} - set(here)
         sec = self.sheet['sections'][self._sheet_section(i)]
         d = QDialog(self.sheet_win)
         d.setWindowTitle('Chords in bar %d' % (i + 1))
@@ -2154,9 +2160,14 @@ class MainWindow(QMainWindow):
         box = QLineEdit(old)
         box.selectAll()
         v.addWidget(box)
-        every = QCheckBox('Also change this bar in the other “%s” sections (%d)' % (sec['name'], len(same) - 1))
+        numbers = [str(k + 1) for k in here]
+        repeats = QCheckBox('Change it every time it is played (bars %s and %s)' % (', '.join(numbers[:-1]), numbers[-1]))
+        repeats.setChecked(True)
+        repeats.setVisible(len(here) > 1)
+        v.addWidget(repeats)
+        every = QCheckBox('Also change this bar in the other “%s” sections (%d)' % (sec['name'], len(others)))
         every.setChecked(True)
-        every.setVisible(len(same) > 1)
+        every.setVisible(bool(others))
         v.addWidget(every)
         note = QLabel('', objectName='soft')
         v.addWidget(note)
@@ -2169,7 +2180,10 @@ class MainWindow(QMainWindow):
                 note.setText('Write chords like C, F#m7, Bb/D or N.C. (no chord).')
                 return
             d.accept()
-            self._sheet_set_chords(same if every.isChecked() else [i], text)
+            change = here if repeats.isChecked() else [i]
+            if others and every.isChecked():
+                change = sorted({x for k in change for x in same[k] if x in others or x in change})
+            self._sheet_set_chords(change, text)
         bb.accepted.connect(save)
         bb.rejected.connect(d.reject)
         d.exec()
@@ -2199,7 +2213,9 @@ class MainWindow(QMainWindow):
         end = bars[s['b'] - 1]['end']
         at = lambda x: 0.0 if x['a'] == 0 else bars[x['a']]['t']
         m = QMenu(self.sheet_win)
-        m.addAction('Play from bar %d' % (i + 1), lambda: self._sheet_play(i))
+        here = self.sheet_win.view.same_place(i)
+        for n in here:
+            m.addAction('Play from bar %d' % (n + 1), lambda n=n: self._sheet_play(n))
         if s['name']:
             def loop():
                 self.set_loop(bars[s['a']]['t'], end, True, jump=True)
@@ -2208,8 +2224,8 @@ class MainWindow(QMainWindow):
             m.addAction('Loop %s' % s['name'], loop)
         m.addSeparator()
         m.addAction('Change chords…', lambda: self._sheet_edit(i))
-        if bars[i]['edited']:
-            m.addAction('Use the recognised chords', lambda: self._sheet_set_chords([i], None))
+        if any(bars[n]['edited'] for n in here):
+            m.addAction('Use the recognised chords', lambda: self._sheet_set_chords(here, None))
         m.addSeparator()
         if s['name']:
             def rename(every):
@@ -2219,9 +2235,15 @@ class MainWindow(QMainWindow):
                         dict(x, name=name) if x['name'] == s['name'] and (every or x['t'] == at(s)) else x for x in items])
             if sum(x['name'] == s['name'] for x in secs) > 1:
                 m.addAction('Rename every “%s”…' % s['name'], lambda: rename(True))
-                m.addAction('Rename only this one…', lambda: rename(False))
+                if len({self._sheet_section(n) for n in here}) == 1:
+                    m.addAction('Rename only this one…', lambda: rename(False))
             else:
                 m.addAction('Rename %s…' % s['name'], lambda: rename(False))
+        if len(here) > 1:  # sections and bar lines belong to one of the times it is played
+            m.addAction('Turn off Compact to change sections or bar lines here',
+                        lambda: self.sheet_win.compact.setChecked(False))
+            m.exec(pos)
+            return
 
         def move(sec):
             self._sheet_save_sections(lambda items: [dict(x, t=t) if x['t'] == at(sec) else x for x in items])

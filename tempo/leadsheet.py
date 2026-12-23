@@ -423,3 +423,217 @@ def build(sheet, sections, source, mine, duration):
     out['per_row'] = mine.get('per_row') or auto
     out['auto_per_row'] = auto
     return out
+
+
+# ---------------------------------------------------------------- compact: repeat signs and endings
+_BASE_NAME = re.compile(r'^(.*?)\s*(\d+)?$')
+
+
+def _parts_of(label):
+    """'A:maj/3' or 'A/C#' -> (root, kind, colour, bass): kind is the chord without its 7th, 9th..."""
+    m = _CHORD.match(display(label))
+    if not m:
+        return (None, '', label if label not in ('N', 'N.C.', '') else 'N', None)
+    root = (_PC[m.group(1).upper()] + _acc(m.group(2))) % 12
+    bass = (_PC[m.group(4).upper()] + _acc(m.group(5))) % 12 if m.group(4) else root
+    q = m.group(3).lower() if m.group(3) != 'M7' else 'maj7'
+    if 'b5' in q or q.startswith(('dim', 'o', '°', 'ø')):
+        kind = 'dim'
+    elif 'sus' in q:
+        kind = 'sus'
+    elif q.startswith(('aug', '+')):
+        kind = 'aug'
+    elif q.startswith(('m', '-')) and not q.startswith('maj'):
+        kind = 'min'
+    else:
+        kind = 'maj'
+    return root, kind, q, bass
+
+
+def _alike(a, b):
+    """How two bars compare: 0 the same, 1 the same but for a detail worth a small note (a 7th, the bass
+    note, a change one beat earlier or later), 2 different. A bar the user corrected is never seen
+    as 'almost' another chord."""
+    if a['beats'] != b['beats'] or len(a['parts']) != len(b['parts']):
+        return 2
+    out = 0
+    for (s, x), (t, y) in zip(a['parts'], b['parts']):
+        if abs(s - t) > 1.01 or x[:2] != y[:2]:
+            return 2
+        if x != y:
+            if a['edited'] or b['edited'] or x[0] is None:
+                return 2
+            out = 1
+        elif abs(s - t) > 0.01:
+            out = 1
+    return out
+
+
+def _merge(bars, at):
+    """One written bar for the bars `at` (one for each time it is played), or None when they differ too much.
+    -> (index of the bar to show, [([times it differs, from 0], index of a bar that shows how), ...])."""
+    votes = [(any(bars[i]['edited'] and _alike(bars[i], bars[j]) == 0 for j in at),
+              sum(_alike(bars[i], bars[j]) == 0 for j in at), -k) for k, i in enumerate(at)]
+    show = at[-max(votes)[2]]
+    notes = []
+    for k, i in enumerate(at):
+        d = _alike(bars[show], bars[i])
+        if d == 2:
+            return None
+        if d == 1:
+            same = next((n for n in notes if _alike(bars[n[1]], bars[i]) == 0), None)
+            if same:
+                same[0].append(k)
+            else:
+                notes.append(([k], i))
+    return (show, notes) if len(notes) <= 2 else None
+
+
+def _repeat(bars, a, size, times):
+    """Write bars a .. a + size * times as one repeat, with endings if the last bars differ.
+    -> (cost, item) or None. The cost is about the number of written bars."""
+    rows = [list(range(a + k * size, a + (k + 1) * size)) for k in range(times)]
+    if size < 4 and all(_alike(bars[a], bars[i]) < 2 for i in rows[0]):
+        return None  # one chord all the time: count in fours
+    body = []
+    for c in range(size):
+        m = _merge(bars, [r[c] for r in rows])
+        if m is None:
+            break
+        body.append((m, [r[c] for r in rows]))
+    n = len(body)
+    if 2 * n < size:
+        return None
+    endings = []  # the times each ending is for
+    for k in range(times if n < size else 0):
+        for e in endings:
+            if all(_merge(bars, [rows[q][c] for q in e + [k]]) for c in range(n, size)):
+                e.append(k)
+                break
+        else:
+            endings.append([k])
+    if len(endings) > 3 or (size < 4 and endings and endings[1:] != [[times - 1]]):
+        return None  # short repeats only get a different last time: more is hard to follow
+    ends = [(e, [(_merge(bars, [rows[q][c] for q in e]), [rows[q][c] for q in e]) for c in range(n, size)])
+            for e in endings]
+    noted = sum(bool(m[1]) for m, _ in body + [x for _, cells in ends for x in cells])
+    if noted > size // 2:
+        return None
+    cost = n + (size - n) * len(ends) + 2.0 + (0.25 if size >= 4 else 0.5) * len(ends) + 0.4 * noted
+    cost += 1.5 if size % 2 else 0.5 if size % 4 and size > 2 else 0.0
+    return cost, {'times': times, 'body': body, 'endings': ends}
+
+
+def _fold(bars, a, b):
+    """The shortest way to write bars a..b-1: -> (cost, [item, ...])."""
+    best = [None] * (b - a) + [(0.0, None, None)]
+    for i in range(b - 1, a - 1, -1):
+        k = i - a
+        best[k] = (1.0 + best[k + 1][0], None, i + 1)
+        for size in range(2, (b - i) // 2 + 1):
+            for times in range(2, (b - i) // size + 1):
+                r = _repeat(bars, i, size, times)
+                if r is None:
+                    break  # more times will not fit either
+                end = i + size * times
+                cost = r[0] + best[end - a][0] + (1.2 if k % min(size, 4) else 0.0)  # keep phrases whole
+                if cost < best[k][0] - 1e-6:
+                    best[k] = (cost, r[1], end)
+    items, i = [], a
+    while i < b:
+        _, item, end = best[i - a]
+        if item is None:
+            if not items or 'times' in items[-1]:
+                items.append({'bars': []})
+            items[-1]['bars'].append(i)
+        else:
+            items.append(item)
+        i = end
+    return best[0][0], items
+
+
+def compact(sheet):
+    """The sheet written with repeat signs and 1st/2nd endings: a list of blocks {'name', 'a', 'b', 'runs'}.
+    A block is a section, or neighbouring sections with the same name and the same chords. Its runs are
+    lists of written bars that belong together:
+    {'bars': [the bars it stands for], 'passes': [the time each of them is played, from 0], 'show': the bar whose
+    chords are written, 'notes': [([times], bar), ...], 'group': id of the repeat or None, 'times': how often it is played,
+    'open', 'close': repeat signs, 'ending': [times] on the bars of an ending, 'first', 'last': of the ending,
+    'length': bars in the ending, on its first bar}."""
+    bars = [dict(b, parts=[(at, _parts_of(c)) for at, c in b['chords']]) for b in sheet['bars']]
+    secs = sheet['sections']
+    alone = [_fold(bars, s['a'], s['b']) for s in secs]
+    base = [_BASE_NAME.match(s['name']).group(1) for s in secs]
+    blocks, k, group = [], 0, 0
+    while k < len(secs):
+        a, size = secs[k]['a'], secs[k]['b'] - secs[k]['a']
+        pick = (k + 1, alone[k][1])
+        j = k + 1
+        while base[k] and j < len(secs) and base[j] == base[k] and secs[j]['b'] - secs[j]['a'] == size:
+            j += 1
+            whole = [r for r in (_repeat(bars, a, n, size * (j - k) // n) for n in range(2, size + 1) if size % n == 0) if r]
+            cost, item = min(whole, key=lambda r: r[0], default=(None, None))
+            if item and cost < sum(x[0] for x in alone[k:j]) - 1e-6:
+                pick = (j, [item])
+        j, items = pick
+        names = [s['name'] for s in secs[k:j]]
+        numbers = [_BASE_NAME.match(x).group(2) for x in names]
+        name = (names[0] if j == k + 1 else '%s %s–%s' % (base[k], numbers[0], numbers[-1]) if all(numbers)
+                else '%s ×%d' % (base[k], j - k))
+        runs = []
+        for item in items:
+            if 'bars' in item:
+                runs.append([_written([i], [0], (i, []), None, 1) for i in item['bars']])
+                continue
+            n = item['times']
+            run = [_written(at, list(range(n)), m, group, n) for m, at in item['body']]
+            run[0]['open'] = True
+            if not item['endings']:
+                run[-1]['close'] = True
+            for passes, cells in item['endings']:
+                part = [dict(_written(at, passes, m, group, n), ending=passes) for m, at in cells]
+                part[0]['first'] = part[-1]['last'] = True
+                part[0]['length'] = len(part)
+                part[-1]['close'] = passes != [n - 1]  # after the last time the music goes on
+                run += part
+            runs.append(run)
+            group += 1
+        blocks.append({'name': name, 'color': secs[k]['name'], 'a': a, 'b': secs[j - 1]['b'], 'runs': runs})
+        k = j
+    return blocks
+
+
+def _written(at, passes, merged, group, times):
+    show, notes = merged
+    return {'bars': at, 'passes': passes, 'show': show, 'notes': [([passes[k] for k in ks], i) for ks, i in notes],
+            'group': group, 'times': times, 'open': False, 'close': False, 'ending': None, 'first': False, 'last': False}
+
+
+def plain(sheet):
+    """The sheet with every bar written out, in the same form as compact()."""
+    return [{'name': s['name'], 'color': s['name'], 'a': s['a'], 'b': s['b'],
+             'runs': [[_written([i], [0], (i, []), None, 1) for i in range(s['a'], s['b'])]]} for s in sheet['sections']]
+
+
+def ordinal(n):
+    return '%d%s' % (n, 'th' if n % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th'))
+
+
+def _signs(text):
+    """'Bbm7b5/F#' with real flat and sharp signs."""
+    return re.sub(r'(?<=[A-G])b|b(?=\d)', '♭', text).replace('#', '♯')
+
+
+def note_texts(sheet, cell, names, semis):
+    """What differs in some of the times a written bar is played: ['2nd: G7', '3rd: C♯ on beat 4']."""
+    out = []
+    main = sheet['bars'][cell['show']]['chords']
+    for passes, i in cell['notes']:
+        other = sheet['bars'][i]['chords']
+        a, b = ([_signs(display(c, names, semis)) for _, c in x] for x in (main, other))
+        if a == b:
+            what = ', '.join('%s on beat %d' % (c, at + 1) for (at, _), (was, _), c in zip(other, main, b) if at != was)
+        else:
+            what = ' '.join(b)
+        out.append('%s: %s' % (', '.join(ordinal(p + 1) for p in passes), what))
+    return out
