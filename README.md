@@ -6,7 +6,7 @@ Works on Windows and Mac.
 
 ## Download
 
-Get the newest version from **[Releases](../../releases/latest)**. New versions are currently built for Intel Macs only. For Windows or Apple Silicon, download the app from **[Tempo 1.12.0](../../releases/tag/v1.12.0)** and then click **Updates** in Tempo.
+Get the newest version from **[Releases](../../releases/latest)**. New versions are currently built for Intel Macs only. For Windows or Apple Silicon, download the app from **[Tempo 1.13.0](../../releases/tag/v1.13.0)** and then click **Updates** in Tempo.
 
 | File | For |
 |---|---|
