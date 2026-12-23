@@ -88,8 +88,10 @@ Player (double-click a song)
     the bars ("Lyrics" turns them off). Only the start of each line is known, so
     a word can end up in the bar beside its own. "PDF..." saves the sheet on A4
     pages, to print it or give it to a student.
-    "Compact" writes bars that come back only once, with repeat signs and 1st
-    and 2nd endings. A small note such as "2nd: G7" shows a detail that differs
+    Rows with many words get fewer and wider bars.
+    "Compact" writes bars that come back only once, with repeat signs, 1st and
+    2nd endings and, when it saves enough, D.C. or D.S. al Coda or al Fine.
+    "x4" means that the repeat is played four times, no number means twice. A small note such as "2nd: G7" shows a detail that differs
     one of the times. Changing a chord there changes it every time it is played,
     unless you untick that.
   - "Export..." saves the song as MP3/WAV/M4A/FLAC with your current
