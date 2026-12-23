@@ -6,6 +6,7 @@
 * Bar start: the beat phase (of 4) with the strongest bass hits and chord changes.
 * Key: average chroma correlated with Krumhansl-Kessler major/minor key profiles.
 """
+import json
 import os
 
 import numpy as np
@@ -355,17 +356,34 @@ def _band(folder):
     return sum(p[:n] for p in parts)
 
 
+def _melody(folder, mono, res):
+    """The sung melody for the lead sheet and how clearly its notes begin (see melody.py), or None when the song is not split."""
+    from . import chords, melody
+    file = find_stem(folder, 'vocals') if folder else None
+    if not file:
+        return None
+    try:
+        song = json.loads(os.environ.get('TEMPO_SONG') or '{}')
+        return melody.find(decode(file, melody.SR).mean(axis=1), res['sheet']['beats'], song.get('key') or res['key'],
+                           chords.tuning(mono) / 3, song.get('lyrics') or ())
+    except Exception:
+        return [], []  # the chords are worth having without the melody
+
+
 def analyze(path, sections=False):
     """With TEMPO_LEADSHEET set in the environment (by app.Analyzer), the result also has 'sheet':
     the chords, bars and sections for the lead sheet. TEMPO_STEMS is the folder with the song's separated
-    instruments, if it has any: they make the chords clearer. (Environment variables, so that run_tempo.py,
+    instruments, if it has any: they make the chords clearer, and the melody comes from the vocals. TEMPO_SONG is what
+    the user knows about the song: {'key': 'A minor', 'lyrics': [[seconds, line], ...]}. (Environment variables, so that run_tempo.py,
     which is built into the stand-alone app, can stay as it is and the quick code update keeps working.)"""
     sheet = os.environ.get('TEMPO_LEADSHEET')
-    band = _band(os.environ.get('TEMPO_STEMS')) if sheet else None
+    stems = os.environ.get('TEMPO_STEMS')
+    band = _band(stems) if sheet else None
     if sheet:  # TEMPO_PROGRESS: the file that tells the window how far this is
         times = 1 if band is None else 2
         progress.start(os.environ.get('TEMPO_PROGRESS'),
-                       ['open'] + ['chords2'] * times + ['beats'] + ['chords'] * times + ['bars', 'sections'])
+                       ['open'] + ['chords2'] * times + ['beats'] + ['chords'] * times + ['bars', 'sections'] +
+                       (['melody'] if stems and find_stem(stems, 'vocals') else []))
         progress.step('open', 2)
     mono = decode(path, SR).mean(axis=1)
     progress.tick()
@@ -375,9 +393,25 @@ def analyze(path, sections=False):
         try:
             res['sheet'] = leadsheet.analyse(mono, band=band)
             res['segments'] = res['sheet'].pop('segments', None) or res.get('segments') or []
+            _agree(res)
+            sung = _melody(stems, mono, res)
+            if sung is not None:
+                res['sheet']['melody'], res['sheet']['begins'] = sung
         except Exception as e:
             res['sheet_error'] = str(e) or type(e).__name__
     return res
+
+
+def _agree(res):
+    """The quick beat finder can count every other beat, or two for every three. The one behind the lead sheet
+    hears the beat more reliably, so when they differ the tempo and the clicks follow the lead sheet."""
+    from . import leadsheet
+    sheet = res['sheet']
+    bpm = leadsheet.tempo_of(sheet)
+    if abs(res['bpm'] / bpm - 1) > 0.04:
+        beats = np.array(sheet['beats'])
+        res['bpm'], res['beats'] = bpm, sheet['beats']
+        res['downbeat'] = int(np.argmin(np.abs(beats - sheet['bar1'])))
 
 
 def beats_for(analysis, user_bpm=None):

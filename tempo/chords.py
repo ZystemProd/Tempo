@@ -25,6 +25,7 @@ WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'ch
 WEIGHTS2 = os.path.join(os.path.dirname(WEIGHTS), 'chords2.npz')
 FPS2 = 10.8  # the second network: 108 frames for every 10 seconds
 SHARE2 = 0.67  # how much the second network counts
+DOUBT2 = 60.0  # how much worse it may find a slash chord in a beat than the major chord on the bass note
 ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
 
 # The chord types looked for: name, triad, bass (semitones above the root), 7th, 9th, 11th, 13th.
@@ -284,15 +285,19 @@ def beat_scores(P, beats, P2=None):
     B = np.hstack([B, np.zeros((len(B), 1))])  # column -1: "either way"
     scores = B[:, cols].sum(axis=2)
     if P2 is not None:
-        # it only knows major, minor and none: other chords count as the one with the same third
+        # it only knows major, minor and none: other chords count as the one with the same third. It often
+        # calls C/G or F/G a plain G: then it does not hear the difference and the first network decides.
         cols2 = [24] + [2 * root + (triad in (1, 4)) for _, triad, *_ in _TYPES for root in range(12)]
+        on_bass = [24] + [2 * ((root + bass) % 12) if bass else 2 * root + (triad in (1, 4))
+                          for _, triad, bass, *_ in _TYPES for root in range(12)]
         L = np.log(np.maximum(P2, 1e-5))
         cum = np.vstack([np.zeros(L.shape[1]), np.cumsum(L, axis=0, dtype=np.float64)])
         at = np.clip(np.asarray(beats) * FPS2, 0, len(P2))
         i = at.astype(int)
         part = (at - i)[:, None]
         cum = cum[i] * (1 - part) + cum[np.minimum(i + 1, len(P2))] * part
-        scores2 = (cum[1:] - cum[:-1])[:, cols2] * (SR / HOP / FPS2)  # as many frames as the first
+        scores2 = (cum[1:] - cum[:-1]) * (SR / HOP / FPS2)  # as many frames as the first
+        scores2 = np.maximum(scores2[:, cols2], scores2[:, on_bass] - DOUBT2 * (np.array(cols2) != on_bass))
         scores = (1 - SHARE2) * scores + SHARE2 * scores2
     return names, scores
 

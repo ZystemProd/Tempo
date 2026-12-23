@@ -85,11 +85,26 @@ Player (double-click a song)
     Click a bar to play from it, double-click to change its chords,
     right-click to rename or move sections. If the bars are wrong, change
     "Beats per bar" or move the bar lines at the top. Chords follow "Pitch".
-    It looks like a printed lead sheet. The slashes are the beats: Tempo finds
-    the chords but not the melody. Songs with timed lyrics have the words under
-    the bars ("Lyrics" turns them off). Only the start of each line is known, so
-    a word can end up in the bar beside its own. "PDF..." saves the sheet on A4
-    pages, to print it or give it to a student.
+    "Redo..." listens to the song again and makes a new sheet, for example
+    after you have split the song into instruments. You choose whether to keep
+    your corrections. If you start over they are put aside, and "Redo..." can
+    bring them back.
+    It looks like a printed lead sheet. Once a song is split into instruments,
+    Tempo also writes out the sung melody. Expect some wrong notes: about
+    8 of 10 were right in the song it was tested on. Right-click a bar and
+    choose "Change melody..." to correct it; "Melody" turns the notes off. Low
+    voices are written an octave higher than they sound. Bars where nobody
+    sings, and songs that are not split, have a slash on every beat. Songs with timed lyrics have
+    the words under the bars ("Lyrics" turns them off). With the melody shown,
+    each syllable stands under the note it is sung on; about 8 of 10 were right
+    in the song it was tested on. Without it only the start of each line is
+    known, so a word can end up in the bar beside its own. "Export" saves the sheet as a
+    PDF on A4 pages, to print it or give it to a student, or as MusicXML.
+    MusicXML is for MuseScore, Sibelius, Dorico or Finale, to change it there:
+    the bars, chords, notes, sections and words as you see them, with repeat
+    signs when "Compact" is on. Bars with slashes make no sound. MuseScore
+    shows D.S. and Coda but plays straight past them, unless you turn on its
+    import setting that infers the type of text before you open the file.
     Rows with many words get fewer and wider bars.
     "Compact" writes bars that come back only once, with repeat signs, 1st and
     2nd endings and, when it saves enough, D.C. or D.S. al Coda or al Fine.
@@ -156,7 +171,8 @@ Explorer or Finder (sub-folders are fine): Tempo adds them within about
 10 seconds. Songs you remove from the library stay in that folder and are
 not added again unless you add them yourself.
 Changes from other computers appear within about 10 seconds. If the same
-song is changed on two computers at once, the latest change is kept.
+song is changed on two computers at once, both changes are kept. If both
+changed the same thing, such as the lyrics, the latest is kept.
 
 WHERE YOUR DATA IS
 ------------------
