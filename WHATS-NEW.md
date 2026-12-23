@@ -5,6 +5,10 @@ before it is published. Write for a musician, not a programmer: one line for eac
 The first sentence is shown in bold, and the rest explains it. Leave out changes to the code itself; if
 there is nothing else, write "Small improvements behind the scenes."
 
+## 1.18.2
+- Tempo tells you when a song can't be added. You see which song it was and why, and the others are still added.
+- Syncing is more robust. One damaged file in your sync folder no longer holds up your other songs.
+
 ## 1.18.1
 - Hears chords like C/G and F/G better. Tempo used to write many of them as a plain G.
 - Older lead sheets get the better chords too. Tempo listens to a song once more when you open its lead sheet, and keeps your corrections.
