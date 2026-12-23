@@ -169,7 +169,8 @@ Explorer or Finder (sub-folders are fine): Tempo adds them within about
 10 seconds. Songs you remove from the library stay in that folder and are
 not added again unless you add them yourself.
 Changes from other computers appear within about 10 seconds. If the same
-song is changed on two computers at once, the latest change is kept.
+song is changed on two computers at once, both changes are kept. If both
+changed the same thing, such as the lyrics, the latest is kept.
 
 WHERE YOUR DATA IS
 ------------------

@@ -38,6 +38,8 @@ sys.modules['sounddevice'] = _sd
 
 from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress  # noqa: E402
 
+subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'check_library.py')], timeout=300, check=True)
+
 # C, F, G and C again, a bar each at 120 beats a minute, with a click on every beat
 SR, BARS = 44100, 24
 NOTES = {'C': (131, 262, 330, 392), 'F': (175, 262, 349, 440), 'G': (98, 247, 294, 392)}
