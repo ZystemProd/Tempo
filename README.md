@@ -6,7 +6,7 @@ Works on Windows and Mac.
 
 ## Download
 
-Get the newest version from **[Releases](../../releases/latest)**:
+Get the newest version from **[Releases](../../releases/latest)**. New versions are currently built for Intel Macs only. For Windows or Apple Silicon, download the app from **[Tempo 1.12.0](../../releases/tag/v1.12.0)** and then click **Updates** in Tempo.
 
 | File | For |
 |---|---|
@@ -23,9 +23,11 @@ Tempo checks for new versions itself: click **Updates** in the toolbar.
 
 ## Publishing a new version
 
-Raise `__version__` in `tempo/__init__.py` and push to `main`. GitHub Actions tags the version (`v1.2.3`), builds the apps and the splitter add-on, and publishes the release automatically (apps after about 5 minutes, add-on a few minutes later). Tempo's **Updates** button finds it from then on.
+Raise `__version__` in `tempo/__init__.py` and push to `main`. GitHub Actions tags the version (`v1.2.3`), builds the app and the splitter add-on for the computers listed under `build` in `packaging/targets.json`, and publishes the release automatically (apps after about 5 minutes, add-on a few minutes later). Tempo's **Updates** button finds it from then on.
 
 Pushes that don't change the version don't publish anything.
+
+To build for more computers again, add `windows` and/or `mac-apple-silicon` to `build` in `packaging/targets.json`. Computers that are left out still get quick updates, as long as Tempo's built-in parts stay the same. A change to `requirements.txt`, `run_tempo.py` or `packaging/build-app.sh` makes the next release a full download, which only the listed computers can install.
 
 ## Credits
 

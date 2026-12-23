@@ -1,8 +1,8 @@
 name: Build and release
 
 # Raising __version__ in tempo/__init__.py on main publishes that version automatically:
-# GitHub tags it (v1.2.3), builds the Windows and Mac apps plus the instrument-splitter
-# add-on, and attaches them to a new release. A release published by hand on GitHub
+# GitHub tags it (v1.2.3), builds the app and the instrument-splitter add-on for the computers
+# listed under "build" in packaging/targets.json, and attaches them to a new release. A release published by hand on GitHub
 # is built the same way. "Run workflow" builds and tests without releasing.
 on:
   push:
@@ -22,15 +22,20 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       publish: ${{ steps.v.outputs.publish }}
       runtime: ${{ steps.v.outputs.runtime }}
+      app: ${{ steps.v.outputs.app }}
+      splitter: ${{ steps.v.outputs.splitter }}
     steps:
       - uses: actions/checkout@v4
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Fingerprint of everything built into the apps besides Tempo's own code. Releases with
-          # the same fingerprint can be installed as a quick code-only update.
-          echo "runtime=$(cat requirements.txt run_tempo.py .github/workflows/release.yml | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          RUNTIME=$(bash packaging/fingerprint.sh)
+          echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
+          for KIND in app splitter; do
+            ROWS=$(jq -ce --arg kind "$KIND" '.available as $a | [.build[] | $a[.][$kind] // error("unknown computer in targets.json")]' packaging/targets.json)
+            echo "$KIND=$ROWS" >> "$GITHUB_OUTPUT"
+          done
           if [ "${{ github.event_name }}" = "release" ]; then
             echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -52,13 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            asset: Tempo-Windows.zip
-          - os: macos-latest
-            asset: Tempo-Mac.zip
-          - os: macos-15-intel
-            asset: Tempo-Mac-Intel.zip
+        include: ${{ fromJSON(needs.version.outputs.app) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -68,24 +67,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pylibrb pyinstaller
-      - name: Check the studio engine
-        run: python -c "from tempo.stretch import rubberband_available as ok, engine_problem as why; print('Rubber Band R3 ready:', ok(), why())"
       - name: Build app
-        run: |
-          echo "${{ needs.version.outputs.runtime }}" > tempo_runtime.txt
-          python -c "import tempo; print(tempo.__version__)" > tempo_version.txt
-          SEP=":"; [ "$RUNNER_OS" = "Windows" ] && SEP=";"
-          ICON=packaging/icon/Tempo.ico; [ "$RUNNER_OS" = "macOS" ] && ICON=packaging/icon/Tempo.icns
-          pyinstaller --noconfirm --windowed --name Tempo --icon "$ICON" \
-            --add-data "tempo/assets${SEP}tempo/assets" \
-            --collect-all imageio_ffmpeg --collect-all pylibrb --collect-data certifi \
-            --exclude-module torch --exclude-module demucs \
-            --add-data "tempo_runtime.txt${SEP}." --add-data "tempo_version.txt${SEP}." \
-            run_tempo.py
+        run: bash packaging/build-app.sh "${{ needs.version.outputs.runtime }}"
       - name: Test quick code updates in the built app
         run: |
           EXE=dist/Tempo/Tempo.exe; [ "$RUNNER_OS" = "macOS" ] && EXE=dist/Tempo.app/Contents/MacOS/Tempo
@@ -133,18 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            asset: Tempo-Splitter-Windows.zip
-            exe: dist/TempoSplitter/TempoSplitter.exe
-            flags: --noconsole
-          - os: macos-latest
-            asset: Tempo-Splitter-Mac.zip
-            exe: dist/TempoSplitter/TempoSplitter
-          - os: macos-15-intel
-            asset: Tempo-Splitter-Mac-Intel.zip
-            exe: dist/TempoSplitter/TempoSplitter
-            constraints: constraints-mac-intel.txt
+        include: ${{ fromJSON(needs.version.outputs.splitter) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
