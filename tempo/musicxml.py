@@ -118,7 +118,12 @@ def _verses(cells, words):
                 lines.append([k])
     after = next((c for c in cells if c['jump']), None)
     name = lambda k: leadsheet.time_name(after, k) if k >= leadsheet.JUMP else '%d.' % (k + 1)
-    return [(' '.join(name(k) for k in x) if len(lines) > 1 else '', x) for x in lines]
+    times = sorted({k for cell in cells for k in cell['passes']})
+    first = [k for k in times if k < leadsheet.JUMP]
+    # when the repeats are played again after the jump, '1.' is clear enough for both times
+    same = dict(zip([k for k in times if k >= leadsheet.JUMP], first)) if len(times) == 2 * len(first) else {}
+    return [(' '.join(name(k) for k in x if same.get(k) not in x) if len(lines) > 1 else '', x)
+            for x in lines]
 
 
 def _numbers(cell):
@@ -208,7 +213,8 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
                 m += [_direction('<%s/>' % sign), '<sound %s="%s"/>' % (sign, sign)]
         if cell['times'] > 2 and cell['open' if cell['group'] in ended else 'close']:
             m.append(_direction(_words('×%d' % cell['times'])))
-        for note in leadsheet.note_texts(sheet, cell, names, semis):
+        note = '  '.join(leadsheet.note_texts(sheet, cell, names, semis))
+        if note:
             m.append(_direction(_words(note, 'font-style="italic" font-size="8"'), 'below'))
         for at, (_, label) in zip(_chord_times(bar['chords'], beats), bar['chords']):
             m.append(_harmony(leadsheet.display(label, names, semis), round(at * beat)))
@@ -218,9 +224,9 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
             if mark in ('segno', 'coda'):
                 continue
             jump, _, more = mark.partition(', ')
-            jumps.append(_direction(_words({'to coda': 'To Coda', 'fine': 'Fine'}.get(jump, jump))))
-            if more:
+            if more:  # the first one ends up nearest to the staff
                 jumps.append(_direction(_words(more)))
+            jumps.append(_direction(_words({'to coda': 'To Coda', 'fine': 'Fine'}.get(jump, jump))))
             jumps.append('<sound %s/>' % ('tocoda="coda"' if mark == 'to coda' else 'fine="yes"' if mark == 'fine' else
                                           'dacapo="yes"' if mark.startswith('D.C.') else 'dalsegno="segno"'))
         # the notes and the words
