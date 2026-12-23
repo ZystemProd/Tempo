@@ -827,7 +827,7 @@ def write_musicxml(path, view):
     """The sheet as the window shows it, for a notation program. -> True when it was saved."""
     v = _for_paper(view)
     text = musicxml.document(v.sheet, v.blocks, v.names, v.semis, v.info, v.timed if v.show_words else None,
-                             {row['cells'][0] for row in v.rows})
+                             {row['cells'][0] for row in v.rows}, v.melody)
     try:
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
