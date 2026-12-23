@@ -66,50 +66,57 @@ class SheetView(QWidget):
         W = self.width()
         per_row = self.sheet['per_row']
         left = max(96, min(170, W * 0.14))
-        cw = (W - left - 28) / per_row
+        wide = W - left - 28
+        cw = wide / per_row
+        most = max(per_row, min(2 * per_row, int(wide / 110)))
         self.rh = max(44.0, min(92.0, cw * 0.36))
         y = 8.0
         for block in self.blocks:
-            at, bracket_rows = self._places(block['runs'], per_row)
+            at, bracket_rows = self._places(block['runs'], per_row, most)
             tops, top = [], y
             for r in range(at[-1][0] + 1):
                 top += BRACKET if r in bracket_rows else 0
                 tops.append(top)
                 top += self.rh
             self.heads.append((QRectF(12, tops[0], left - 16, top - tops[0]), block))
-            for (r, c), cell in zip(at, (x for run in block['runs'] for x in run)):
+            for (r, c, n), cell in zip(at, (x for run in block['runs'] for x in run)):
                 for i in cell['bars']:
                     self.where[i] = len(self.cells)
-                self.cells.append((QRectF(left + 8 + c * cw, tops[r], cw, self.rh), cell))
+                self.cells.append((QRectF(left + 8 + c * wide / n, tops[r], wide / n, self.rh), cell))
             y = top + 14
         self.setMinimumHeight(int(y + 6))
         self.update()
 
     @staticmethod
-    def _places(runs, per_row):
-        """Row and column of every written bar, and the rows that need room for a bracket above them.
-        A run starts on a new row unless it fits in the rest of this one; the 2nd ending is written under
-        the 1st."""
-        at, brackets = [], set()
+    def _places(runs, per_row, most):
+        """(row, column, columns in that row) of every written bar, and the rows that need room for a
+        bracket above them. A run starts on a new row unless it fits in the rest of this one. All endings
+        of a repeat share a row, with narrower bars when needed: up to `most`, then they go under it."""
+        at, brackets, columns = [], set(), {}
         r = c = 0
-        full = False  # nothing more on this row
         for run in runs:
-            if c and (full or c + len(run) > per_row):
+            if c and c + len(run) > per_row:
                 r, c = r + 1, 0
-            full, first = False, None
+            first, limit = None, per_row
             for cell in run:
-                if cell['first'] and first is not None:
-                    r, c = r + 1, first
-                    full = True
-                elif c == per_row or (cell['first'] and c + cell['length'] > per_row):
+                if cell['first']:
+                    n = cell['length']
+                    if c + n > most or (first is None and c == per_row):
+                        under = first if first is not None and first + n <= most else 0
+                        r, c = r + 1, under
+                        if under:
+                            columns[r] = columns[r - 1]
+                    if first is None:
+                        first = c
+                    limit = max(per_row, c + n) if c + n <= most else per_row
+                elif c >= limit:
                     r, c = r + 1, 0
-                if cell['first'] and first is None:
-                    first = c
                 if cell['ending'] is not None:
                     brackets.add(r)
                 at.append((r, c))
                 c += 1
-        return at, brackets
+                columns[r] = max(per_row, c, columns.get(r, 0))
+        return [(r, c, columns[r]) for r, c in at], brackets
 
     def set_pos(self, t):
         """Light up the bar at t seconds."""
