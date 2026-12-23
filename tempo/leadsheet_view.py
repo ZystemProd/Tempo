@@ -14,9 +14,11 @@ from . import words as words_mod
 DESK, PAPER, INK, SOFT = '#2b2725', '#ffffff', '#111111', '#6a6a6a'
 NOW, HOVER, RED = '#ffe45c', '#f1efe9', '#c8174a'
 DRAFT = '#767676'  # chords that may still change
+UNSURE = '#8a8a8a'  # the question mark after a chord that Tempo is not sure of
 HINT = 'Click a bar to play from it. Double-click to change its chords. Right-click for more.'
 HINT_COMPACT = ('Click a bar to play from it. Double-click to change its chords every time it is played. '
                 'Right-click to choose which time to play.')
+HINT_UNSURE = 'A ? after a chord: Tempo is not sure of it. '
 WIDTH = 1000.0  # the page is designed this wide, then scaled to the window
 A4 = 2 ** 0.5
 BRACKET = 18  # room above a row for the brackets of 1st and 2nd endings
@@ -480,10 +482,13 @@ class SheetView(QWidget):
     def _tip(self, cell):
         """Which bars a written bar stands for, and what differs between them."""
         n = [str(i + 1) for i in cell['bars']]
-        if len(n) < 2:
-            return 'Bar ' + n[0]
-        return '\n'.join(['Bars %s and %s' % (', '.join(n[:-1]), n[-1])] +
-                         leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
+        out = ['Bar ' + n[0] if len(n) < 2 else 'Bars %s and %s' % (', '.join(n[:-1]), n[-1])]
+        out += leadsheet.note_texts(self.sheet, cell, self.names, self.semis)
+        chords = self.sheet['bars'][cell['show']]['chords']
+        unsure = [leadsheet.display(chords[k][1], self.names, self.semis) for k in leadsheet.unsure(self.sheet, cell)]
+        if unsure:
+            out.append('Tempo is not sure of %s. Double-click to change it.' % ' and '.join(dict.fromkeys(unsure)))
+        return '\n'.join(out)
 
     # ---------- painting ----------
     def _symbol(self, p, x, y, sign, size=STAFF):
@@ -518,14 +523,19 @@ class SheetView(QWidget):
                     x += QFontMetricsF(f).horizontalAdvance(t)
         return x - start
 
-    def _chord(self, p, text, x, y, room):
-        """One chord from x: a big root with a smaller quality, made smaller when there is little room."""
+    def _chord(self, p, text, x, y, room, unsure=False):
+        """One chord from x: a big root with a smaller quality, made smaller when there is little room.
+        unsure: with a small grey question mark after it."""
         m = _SPLIT.match(text)
         size = (20 if m else 14) * self.s
         parts = [(m.group(1) + m.group(2), 1.0), (m.group(3), 0.74), (m.group(4) or '', 0.8)] if m else [(text, 1.0)]
-        while self._text(None, 0, 0, parts, size, True) > room and size > 9 * self.s:
+        mark = [('?', 0.7)] if unsure else []
+        while self._text(None, 0, 0, parts + mark, size, True) > room and size > 9 * self.s:
             size *= 0.93
-        self._text(p, x, y, parts, size, True)
+        x += self._text(p, x, y, parts, size, True)
+        if unsure:
+            p.setPen(QColor(UNSURE))
+            self._text(p, x + 0.08 * size, y - 0.36 * size, mark, size, True)
 
     def _repeat_sign(self, p, x, y, opens):
         """A thick and a thin line with two dots. x: the left edge of an opening sign, the right one of a closing sign."""
@@ -691,10 +701,12 @@ class SheetView(QWidget):
             else:
                 for b in range(int(bar['beats'])):
                     self._symbol(p, beat_x(b), y + 2 * SPACE * s, _SLASH)
+            unsure = [] if self.printing else leadsheet.unsure(self.sheet, cell)  # on paper only the chords
             for j, (at, label) in enumerate(bar['chords']):
                 end = beat_x(bar['chords'][j + 1][0]) - 5 * s if j + 1 < len(bar['chords']) else r.right() - (34 if self._counted(cell) else 2) * s
                 p.setPen(ink)
-                self._chord(p, leadsheet.display(label, self.names, self.semis), beat_x(at), chords, end - beat_x(at))
+                self._chord(p, leadsheet.display(label, self.names, self.semis), beat_x(at), chords,
+                            end - beat_x(at), j in unsure)
             # the line after this bar
             if cell['open']:
                 self._repeat_sign(p, r.left() if first > r.left() + 12 * s else r.left() - 16 * s, y, True)
@@ -1068,9 +1080,14 @@ class LeadSheetWindow(QWidget):
 
     def _compact(self, on):
         self.view.set_compact(on)
-        self.hint.setText(HINT_COMPACT if on else HINT)
+        self._show_hint()
         self.setting.emit('compact', on)
         QTimer.singleShot(0, self.view.show_playing)  # once the scroll area knows the new height
+
+    def _show_hint(self):
+        sheet = self.view.sheet
+        marks = sheet and any(b['unsure'] for b in sheet['bars'])
+        self.hint.setText((HINT_UNSURE if marks else '') + (HINT_COMPACT if self.compact.isChecked() else HINT))
 
     def _words(self, on):
         self.view.set_words(on)
@@ -1164,6 +1181,7 @@ class LeadSheetWindow(QWidget):
             box.setCurrentIndex(max(0, box.findData(chosen or 0)))
         self.view.set_sheet(sheet, names, semis, timed, sung)
         self._place_text(-1)
+        self._show_hint()
         self.words.setVisible(self.view.words is not None)  # only songs with timed lyrics
         self.melody.setVisible(any(b['notes'] for b in sheet['bars']))
         self.scroll.verticalScrollBar().setValue(keep)
