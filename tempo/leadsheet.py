@@ -21,7 +21,7 @@ from . import parts as parts_mod
 from . import progress
 from . import sections as sections_mod
 
-VERSION = 4
+VERSION = 5
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -93,6 +93,13 @@ def _chord_changes(P, groups=2, rate=(chords_mod.SR, chords_mod.HOP)):
     return c - c.mean()
 
 
+def tempo_of(sheet):
+    """Beats a minute, from all the beats that were found, so that a slower ending does not count much."""
+    beats = np.asarray(sheet['beats'], dtype=np.float64)
+    n = min(32, len(beats) - 1)
+    return round(float(60.0 * n / np.median(beats[n:] - beats[:-n])), 1)
+
+
 def _learn_from_repeats(scores, seventh, P, edges, starts, meter):
     """A verse that comes back is easier to hear the second time: add what the same bar says in the other
     places where the chords around it are the same."""
@@ -112,7 +119,8 @@ def _learn_from_repeats(scores, seventh, P, edges, starts, meter):
         best = np.lib.stride_tricks.sliding_window_view(run, 8).max(axis=1)[:n - lag]
         k = np.arange(len(best))
         around[k, k + lag] = around[k + lag, k] = best
-    W = np.where(S > 0.6, np.maximum(0, around - 0.75), 0) / 0.25
+    # the more alike the bars themselves, the more they count: a verse can come back with one other chord
+    W = np.clip((S - 0.6) / 0.4, 0, 1) * np.maximum(0, around - 0.75) / 0.25
     out, out7 = scores.copy(), seventh.copy()
     B7 = np.array([seventh[i:i + meter] for i in full])
     B = np.array([scores[i:i + meter] for i in full])

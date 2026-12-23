@@ -375,9 +375,22 @@ def analyze(path, sections=False):
         try:
             res['sheet'] = leadsheet.analyse(mono, band=band)
             res['segments'] = res['sheet'].pop('segments', None) or res.get('segments') or []
+            _agree(res)
         except Exception as e:
             res['sheet_error'] = str(e) or type(e).__name__
     return res
+
+
+def _agree(res):
+    """The quick beat finder can count every other beat, or two for every three. The one behind the lead sheet
+    hears the beat more reliably, so when they differ the tempo and the clicks follow the lead sheet."""
+    from . import leadsheet
+    sheet = res['sheet']
+    bpm = leadsheet.tempo_of(sheet)
+    if abs(res['bpm'] / bpm - 1) > 0.04:
+        beats = np.array(sheet['beats'])
+        res['bpm'], res['beats'] = bpm, sheet['beats']
+        res['downbeat'] = int(np.argmin(np.abs(beats - sheet['bar1'])))
 
 
 def beats_for(analysis, user_bpm=None):
