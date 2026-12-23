@@ -2,6 +2,13 @@ tempo/assets/chords.npz holds the trained weights of the chord recognition model
 "Large-Vocabulary Chord Transcription via Chord Structure Decomposition" (Jiang, Chen, Li, Xia; ISMIR 2019),
 https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition, stored as 16-bit numbers.
 
+Changed for Tempo: the last two layers (the LSTM and the output) were trained further, to hear chords over another
+bass note (C/G, F/G) and sus chords. The training used made-up songs, played by a synthesizer, and recordings from
+GuitarSet, on which the network was held to its original answers. No recordings are included here.
+GuitarSet: Q. Xi, R. Bittner, J. Pauwels, X. Ye, J. P. Bello, "GuitarSet: A Dataset for Guitar Transcription",
+ISMIR 2018, https://zenodo.org/records/3371780, Creative Commons Attribution 4.0 International,
+https://creativecommons.org/licenses/by/4.0/
+
 MIT License
 
 Copyright (c) 2023 Music X Lab

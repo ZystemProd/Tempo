@@ -2,6 +2,9 @@ The numbers in chords2.npz are the trained weights of the major/minor chord reco
 "A Bi-Directional Transformer for Musical Chord Recognition" (Park, Choi, Jeon, Kim, Park; ISMIR 2019),
 https://github.com/jayg996/BTC-ISMIR19, stored as 16-bit numbers.
 
+Changed for Tempo: the last layer and the output were trained further in the same way and on the same kinds of
+recordings as chords.npz; see chords-LICENSE.txt.
+
 MIT License
 
 Copyright (c) 2019 Jonggwon Park
