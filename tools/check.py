@@ -35,7 +35,7 @@ _sd.query_devices = lambda kind=None: {'default_samplerate': 44100.0}
 _sd.OutputStream = _Stream
 sys.modules['sounddevice'] = _sd
 
-from tempo import app as tapp, audio, leadsheet_view  # noqa: E402
+from tempo import app as tapp, audio, leadsheet, leadsheet_view, progress  # noqa: E402
 
 # C, F, G and C again, a bar each at 120 beats a minute, with a click on every beat
 SR, BARS = 44100, 24
@@ -50,13 +50,16 @@ audio.write_wav(song, np.stack([mono, mono], 1), SR)
 
 out = os.path.join(WORK, 'check.json')
 subprocess.run([sys.executable, os.path.join(ROOT, 'run_tempo.py'), '--analyze', song, out, 'sections'],
-               env=dict(os.environ, TEMPO_LEADSHEET='1'), timeout=300, check=True)
+               env=dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_PROGRESS=out + '.progress'), timeout=300, check=True)
 with open(out) as f:
     found = json.load(f)
 assert not found.get('error'), found.get('error')
 assert abs(found['bpm'] - 120) < 2, found['bpm']
 assert found['sheet']['chords'], 'no chords found'
 print('analysis: %.1f bpm, %s, %d chord changes' % (found['bpm'], found['key'], len(found['sheet']['chords'])))
+
+draft = progress.read_draft(out + '.progress')
+assert draft and draft[1]['heard'] > 40, 'no lead sheet to show during the analysis'
 
 QApplication.setApplicationName('Tempo')
 qa = QApplication([])
@@ -95,6 +98,10 @@ for compact in (False, True):
 pdf = os.path.join(WORK, 'check.pdf')
 assert leadsheet_view.write_pdf(pdf, sheet.view) and os.path.getsize(pdf) > 1000
 print('lead sheet: %d bars in %d rows' % (len(w.sheet['bars']), len(sheet.view.rows)))
+sheet.show_progress(0.5, 'Listening…', progress.time_text(30))
+sheet.show_draft(leadsheet.build(draft[1], [], 'audio', {}, 48.0), heard=draft[1]['heard'], names=leadsheet.note_names(''))
+settle()
+assert not sheet.grab().isNull() and sheet.draft.known, 'the unfinished lead sheet is empty'
 sheet.close()
 w.player.close()
 print('All right.')

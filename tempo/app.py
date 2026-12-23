@@ -914,7 +914,9 @@ class Analyzer:
         self.q = []
         self.pending = set()
         self.seq = 0
-        self.now = (None, '')  # the song whose lead sheet is being made, and its progress file
+        self.now = (None, '', 0.0, False)  # the song whose lead sheet is being made, its progress file, when
+        # that began, and whether its separated instruments are used too
+        self.took = {}  # song: (seconds its lead sheet took, separated instruments used)
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -931,8 +933,13 @@ class Analyzer:
 
     def progress(self, sid):
         """How far the lead sheet of this song is: (0..1, what is going on), or None while it waits."""
-        now, path = self.now
+        now, path = self.now[:2]
         return progress.read(path) if now == sid else None
+
+    def draft(self, sid, seen=None):
+        """(stamp, unfinished lead sheet) of this song, or None when there is nothing newer than the stamp `seen`."""
+        now, path = self.now[:2]
+        return progress.read_draft(path, seen) if now == sid else None
 
     @staticmethod
     def _command(args):
@@ -955,7 +962,7 @@ class Analyzer:
                 env = None
                 if sections == 'sheet':  # see analysis.analyze
                     env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems, TEMPO_PROGRESS=out + '.progress')
-                    self.now = (sid, out + '.progress')
+                    self.now = (sid, out + '.progress', time.monotonic(), bool(stems))
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
                 subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -963,12 +970,14 @@ class Analyzer:
                     res = json.load(f)
                 if res.get('error'):
                     raise RuntimeError(res['error'])
+                if res.get('sheet'):
+                    self.took[sid] = (time.monotonic() - self.now[2], self.now[3])
                 self.bus.analyzed.emit(sid, res, '')
             except Exception as e:
                 self.bus.analyzed.emit(sid, None, str(e) or type(e).__name__)
             finally:
-                self.now = (None, '')
-                for f in (out, out + '.progress', out + '.progress.tmp'):
+                self.now = (None, '', 0.0, False)
+                for f in [out] + progress.files(out + '.progress'):
                     try:
                         os.remove(f)
                     except OSError:
@@ -1029,6 +1038,8 @@ class MainWindow(QMainWindow):
         self._sheet_busy = set()
         self._sheet_error = {}
         self._sheet_read = 0.0  # when the progress was last looked at
+        self._sheet_left = (None, None)  # when the analysis began, and progress.TimeLeft for it
+        self._sheet_draft = None  # stamp of the unfinished lead sheet in the window
         self._refresh_later = QTimer(self, singleShot=True, interval=600, timeout=self.refresh)
         self.player = Player()
         self.song = None
@@ -2077,7 +2088,7 @@ class MainWindow(QMainWindow):
             if self._sheet_error.get(s['id']):
                 w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
                 return
-            w.show_progress(*(self.analyzer.progress(s['id']) or (0.0, 'Starting…')))
+            self._show_sheet_progress(True)
             if s['id'] not in self._sheet_busy:
                 self._sheet_busy.add(s['id'])
                 self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True,
@@ -2092,6 +2103,31 @@ class MainWindow(QMainWindow):
                  if self.ly_song == s['id'] and self.ly_synced else None)
         w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, words)
         w.view.set_pos(self.player.position())
+
+    def _show_sheet_progress(self, fresh=False):
+        """The progress bar, the time left and the unfinished lead sheet of the open song.
+        fresh: also draw what was there before, in another key for example."""
+        w, s = self.sheet_win, self.song
+        at = self.analyzer.progress(s['id'])
+        if at:
+            _, _, began, split = self.analyzer.now
+            if self._sheet_left[0] != began:
+                speed = float(self.settings.value('sheet_speed_split' if split else 'sheet_speed', 0) or 0)
+                self._sheet_left = (began, progress.TimeLeft(speed * (s['duration'] or 0) or None))
+            left = self._sheet_left[1].seconds(at[0], time.monotonic() - began) if began else None
+            w.show_progress(*at, progress.time_text(left))
+        elif fresh:
+            w.show_progress(0.0, 'Starting…')
+        new = self.analyzer.draft(s['id'], None if fresh else self._sheet_draft)
+        if new:
+            self._sheet_draft, data = new
+            try:
+                sheet = leadsheet.build(data, [], 'audio', leadsheet.stored(s), self.player.duration)
+                w.show_draft(sheet, leadsheet.note_names(s['key'], self.whole), self.whole, data['heard'])
+            except (KeyError, IndexError, TypeError, ValueError):
+                pass  # only a preview
+        elif fresh:
+            w.show_draft(None)
 
     def _update_sheet_bar(self):
         w = self.sheet_win
@@ -2118,6 +2154,7 @@ class MainWindow(QMainWindow):
             w.view.semis = self.whole
             w.view.update()
         w.view.set_info(info)
+        w.draft.set_info(info)
 
     def _save_sheet(self, **changes):
         d = dict(leadsheet.stored(self.song), **changes)
@@ -2334,6 +2371,9 @@ class MainWindow(QMainWindow):
         if 'sheet' in res or failed:
             self._sheet_busy.discard(sid)
             self._sheet_error[sid] = failed
+            took = self.analyzer.took.pop(sid, None)
+            if took and s['duration']:  # for the time left of the next song
+                self.settings.setValue('sheet_speed_split' if took[1] else 'sheet_speed', took[0] / s['duration'])
         if 'sheet' not in res and old.get('sheet'):
             res = dict(res, sheet=old['sheet'])
         fields = {'analysis': json.dumps(res)}
@@ -2844,9 +2884,7 @@ class MainWindow(QMainWindow):
             self.sheet_win.view.set_pos(pos)
             if self.song and self.sheet_win.busy.isVisible() and time.monotonic() - self._sheet_read > 0.25:
                 self._sheet_read = time.monotonic()
-                at = self.analyzer.progress(self.song['id'])
-                if at:
-                    self.sheet_win.show_progress(*at)
+                self._show_sheet_progress()
         if p.counting_in():
             self.time_lbl.setText('Count-in…')
         else:

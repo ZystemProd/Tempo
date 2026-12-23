@@ -79,15 +79,16 @@ def _length_cost(n):
     return 0.45 if n % 2 == 0 else 0.75
 
 
-def _chord_changes(P):
-    """How much harmony and bass change at every frame of the beat network, 0 on average."""
-    cum = np.vstack([np.zeros(86), np.cumsum(P[:, :86], axis=0, dtype=np.float64)])
+def _chord_changes(P, groups=2, rate=(chords_mod.SR, chords_mod.HOP)):
+    """How much harmony and bass change at every frame of the beat network, 0 on average.
+    P: probabilities that add up to `groups`, rate[0] / rate[1] frames a second."""
+    cum = np.vstack([np.zeros(P.shape[1]), np.cumsum(P, axis=0, dtype=np.float64)])
     n = len(P)
-    t = np.arange(int(n * chords_mod.HOP / chords_mod.SR * beats_mod.FPS) + 1) / float(beats_mod.FPS)
-    at = lambda s: np.clip(np.round((t + s) * chords_mod.SR / chords_mod.HOP).astype(int), 0, n)
+    t = np.arange(int(n * rate[1] / rate[0] * beats_mod.FPS) + 1) / float(beats_mod.FPS)
+    at = lambda s: np.clip(np.round((t + s) * rate[0] / rate[1]).astype(int), 0, n)
     mean = lambda a, b: (cum[b] - cum[a]) / np.maximum(b - a, 1)[:, None]
     old, new = mean(at(-0.55), at(-0.05)), mean(at(0.05), at(0.55))
-    c = np.maximum(0, 2 - np.sqrt(np.maximum(old * new, 0)).sum(axis=1)) / 2
+    c = np.maximum(0, groups - np.sqrt(np.maximum(old * new, 0)).sum(axis=1)) / groups
     return c - c.mean()
 
 
@@ -149,6 +150,77 @@ def _unit(X):
     return X / (np.linalg.norm(X, axis=-1, keepdims=True) + 1e-9)
 
 
+def _bar_grid(found, meter, first, duration):
+    """The answer of beats.track() for the whole recording: beat times, the first bar line, the bar lines that
+    come early, the beats that start a bar, and what a new chord costs on every beat."""
+    beats = all_beats(found, duration)
+    first = first + int(np.argmin(np.abs(beats - found[0])))
+    bar1 = float(beats[first[0]])
+    lines = [round(float(beats[b]), 3) for a, b in zip(first[:-1], first[1:]) if b - a != meter]
+    starts = bar_starts(beats, meter, bar1, 0, lines)
+    pen = np.full(len(beats), 60.0)
+    if meter % 2 == 0:  # the middle of the bar
+        pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
+    pen[starts] = 9.0
+    return beats, bar1, lines, starts, pen
+
+
+def _labels(P, P2, edges, starts, meter, pen):
+    """The chord on every beat. edges: the beat times and the end of the recording."""
+    names, scores = chords_mod.beat_scores(P, edges, P2)
+    fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
+    scores[:, 0] -= np.diff(fr)  # 'no chord' has to be clear: quiet chords make the network doubt
+    seventh = np.array([P[a:max(a + 1, b), 86:89].mean(axis=0) for a, b in zip(fr[:-1], fr[1:])])
+    scores, seventh = _learn_from_repeats(scores, seventh, P, edges, starts, meter)
+    return _sevenths([names[c] for c in chords_mod.decode(scores, pen)], seventh, starts)
+
+
+def _changes(beats, labels):
+    return [[round(float(beats[i]), 3), c] for i, c in enumerate(labels) if i == 0 or c != labels[i - 1]]
+
+
+class _Draft:
+    """The lead sheet while it is being made, for the window to show. It first grows with the beats, with the
+    chords of the quick second network, and then follows the first network. Bars and chords may still change.
+    This never changes the result, and when it fails the analysis goes on without it."""
+
+    def __init__(self, P2, duration):
+        self.P2, self.duration = P2, duration
+        self.change = 8.0 * _chord_changes(P2, 1, (chords_mod.FPS2, 1))
+        self.sketch = beats_mod.Sketch()
+        self.grid = None
+
+    def beats(self, act):
+        """More of the song has been searched for beats: act is what is known from the start."""
+        try:
+            n = len(act)
+            found, meter, first = self.sketch.add(act, np.pad(self.change[:n], (0, max(0, n - len(self.change)))))
+            if len(found) < 8 or not len(first):
+                return
+            self.grid = _bar_grid(found, meter, first, self.duration) + (meter,)
+            beats, pen = self.grid[0], self.grid[4]
+            self._show(chords_mod.quick(self.P2, np.r_[beats, self.duration], pen), n / float(beats_mod.FPS))
+        except Exception:
+            self.grid = None
+
+    def chords(self, P):
+        """The first network has a better idea of the chords."""
+        if self.grid:
+            try:
+                beats, _, _, starts, pen, meter = self.grid
+                self._show(_labels(P, self.P2, np.r_[beats, self.duration], starts, meter, pen), self.duration)
+            except Exception:
+                self.grid = None
+
+    def _show(self, labels, heard):
+        """heard: the bars from this time on stay empty."""
+        beats, bar1, lines, _, _, meter = self.grid
+        labels = [c if t < heard - 0.05 else '' for t, c in zip(beats, labels)]
+        progress.draft({'meter': meter, 'bar1': round(bar1, 3), 'lines': lines, 'start': 0.0, 'end': self.duration,
+                        'beats': [round(float(t), 3) for t in beats], 'chords': _changes(beats, labels),
+                        'heard': round(min(heard, self.duration), 3)})
+
+
 def analyse(mono, P=None, act=None, band=None, P2=None):
     """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
     named Verse 1, Chorus...). band: the same song without drums and vocals, if
@@ -158,42 +230,26 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
     if band is not None and abs(len(band) - len(mono)) >= chords_mod.SR:
         band = None
 
-    def heard(network):
-        A = network(mono)
-        if band is not None:  # drums and vocals hide chords
-            B = network(np.asarray(band, dtype=np.float32))
-            n = min(len(A), len(B))
-            A[:n] = (A[:n] + B[:n]) / 2
-        return A
-    if P is None:
-        P = heard(chords_mod.probabilities)
+    def heard(network, tell=None):
+        mix = lambda A, B: np.vstack([(A[:len(B)] + B[:len(A)]) / 2, A[len(B):]])
+        A = network(mono, tell)
+        if band is None:  # drums and vocals hide chords
+            return A
+        return mix(A, network(np.asarray(band, dtype=np.float32), tell and (lambda B: tell(mix(A, B)))))
     if P2 is None:
-        P2 = heard(chords_mod.probabilities2)
+        P2 = heard(lambda x, _: chords_mod.probabilities2(x))
+    draft = _Draft(P2, duration) if progress.wanted() else None
     if act is None:
-        act = beats_mod.activations(mono)
-    change = _chord_changes(P)[:len(act)]
+        act = beats_mod.activations(mono, draft and draft.beats)
+    if P is None:
+        P = heard(lambda x, tell: chords_mod.probabilities(x, heard=tell), draft and draft.chords)
+    change = _chord_changes(P[:, :86])[:len(act)]
     found, meter, first = beats_mod.track(act, 8.0 * np.pad(change, (0, len(act) - len(change))))
     if len(found) < 8 or not len(first):
         raise ValueError('no steady beat found in this song')
-    beats = all_beats(found, duration)
-    first = first + int(np.argmin(np.abs(beats - found[0])))
-    bar1 = float(beats[first[0]])
-    lines = [round(float(beats[b]), 3) for a, b in zip(first[:-1], first[1:]) if b - a != meter]
-    starts = bar_starts(beats, meter, bar1, 0, lines)
+    beats, bar1, lines, starts, pen = _bar_grid(found, meter, first, duration)
     edges = np.r_[beats, duration]
-    mean = lambda X, a, b: X[a:max(a + 1, b)].mean(axis=0)
-    pen = np.full(len(beats), 60.0)
-    if meter % 2 == 0:  # the middle of the bar
-        pen[[i + meter // 2 for i in starts if i + meter // 2 < len(beats)]] = 27.0
-    pen[starts] = 9.0
-    names, scores = chords_mod.beat_scores(P, edges, P2)
-    fr = np.clip(np.round(edges * chords_mod.SR / chords_mod.HOP).astype(int), 0, len(P))
-    scores[:, 0] -= np.diff(fr)  # 'no chord' has to be clear: quiet chords make the network doubt
-    seventh = np.array([mean(P[:, 86:89], a, b) for a, b in zip(fr[:-1], fr[1:])])
-    scores, seventh = _learn_from_repeats(scores, seventh, P, edges, starts, meter)
-    labels = [names[c] for c in chords_mod.decode(scores, pen)]
-    labels = _sevenths(labels, seventh, starts)
-    chords = [[round(float(beats[i]), 3), c] for i, c in enumerate(labels) if i == 0 or c != labels[i - 1]]
+    chords = _changes(beats, _labels(P, P2, edges, starts, meter, pen))
     # silence at the start and end is not part of the song
     rms = np.array([np.sqrt(np.mean(mono[int(a * chords_mod.SR):max(int(b * chords_mod.SR), int(a * chords_mod.SR) + 1)] ** 2))
                     for a, b in zip(edges[:-1], edges[1:])])

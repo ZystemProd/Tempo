@@ -364,8 +364,8 @@ def analyze(path, sections=False):
     band = _band(os.environ.get('TEMPO_STEMS')) if sheet else None
     if sheet:  # TEMPO_PROGRESS: the file that tells the window how far this is
         times = 1 if band is None else 2
-        chords = ['chords'] * times + ['chords2'] * times
-        progress.start(os.environ.get('TEMPO_PROGRESS'), ['open'] + chords + ['beats', 'bars', 'sections'])
+        progress.start(os.environ.get('TEMPO_PROGRESS'),
+                       ['open'] + ['chords2'] * times + ['beats'] + ['chords'] * times + ['bars', 'sections'])
         progress.step('open', 2)
     mono = decode(path, SR).mean(axis=1)
     progress.tick()
