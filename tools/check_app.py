@@ -16,6 +16,8 @@ os.environ['TEMPO_DATA_DIR'] = os.path.join(WORK, 'data')
 sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
 
 import numpy as np  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent, QNativeGestureEvent, QPointingDevice, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox  # noqa: E402
 
 import sandbox  # noqa: E402
@@ -289,6 +291,93 @@ w.jump_section(1)
 assert abs(p.position() - 1.5) < 0.01
 w._section_reset()
 assert not w.lib.get(second)['sections']
+
+# zooming in on the waveform: how far, what stays in view, and that clicks and drags still find the right place
+long = os.path.join(WORK, 'songs', 'Long.wav')
+hum = np.tile(tone(330, 1) * np.linspace(1, 0.2, SR), 60)
+audio.write_wav(long, np.stack([hum, hum], 1).astype(np.float32), SR)
+third = w.lib.add_file(long)
+open_song(third)
+wave = w.wave
+near = lambda a, b, d=0.1: abs(a - b) < d
+seen = lambda: tuple(round(x, 2) for x in wave.view)
+
+
+def mouse(kind, x, y=60, button=Qt.LeftButton):
+    at = QPointF(x, y)
+    held = Qt.NoButton if kind == QEvent.MouseButtonRelease else button
+    qa.sendEvent(wave, QMouseEvent(kind, at, wave.mapToGlobal(at), button, held, Qt.NoModifier))
+
+
+def drag(a, b, y=60):
+    mouse(QEvent.MouseButtonPress, a, y)
+    mouse(QEvent.MouseMove, b, y)
+    mouse(QEvent.MouseButtonRelease, b, y)
+
+
+def scroll(dx, dy, keys=Qt.NoModifier, x=0):
+    e = QWheelEvent(QPointF(x, 60), wave.mapToGlobal(QPointF(x, 60)), QPoint(), QPoint(dx, dy), Qt.NoButton, keys,
+                    Qt.NoScrollPhase, False)
+    qa.sendEvent(wave, e)
+
+
+W = wave.width()
+assert seen() == (0, 60) and len(wave.peaks) == 12800
+assert wave.whole_btn.isHidden() and wave.loop_btn.isHidden() and not wave.out_btn.isEnabled()
+scroll(0, 120, Qt.ControlModifier, W / 2)
+assert near(wave.view[1], 48) and near(wave.view[0] + wave.view[1] / 2, 30), 'the place under the mouse moved'
+for _ in range(20):
+    scroll(0, 120, Qt.ControlModifier, W / 2)
+assert near(wave.view[1], 8) and near(wave.view[0], 26) and not wave.in_btn.isEnabled(), 'zoomed in too far'
+assert not wave.grab().isNull()
+scroll(-120, 0)
+assert near(wave.view[0], 26.8) and near(wave.view[1], 8)
+drag(W * 0.25, W * 0.5)
+assert near(w.loop_a, 28.8) and near(w.loop_b, 30.8), (w.loop_a, w.loop_b)
+drag(W * 0.75, W * 0.75)
+assert near(p.position(), 32.8)
+w._tick()
+w._save_sections([{'t': 0, 'name': 'Verse'}, {'t': 28, 'name': 'Chorus'}])
+wave.grab()
+drag(W * 0.15 + 12, W * 0.4, 10)  # the marker is at 28 s
+assert near(w._sections()[1]['t'], 30), w._sections()
+# the view turns to the music, but not while the user looks at another part
+w.set_loop(None, None, False)
+p.seek(40)  # as if the music got there
+until(lambda: near(wave.view[0], 39.36))
+drag(wave._free * 0.05, wave._free * 0.05, wave.height() - 8)  # the strip with the whole song
+until(lambda: near(wave.view[0], 0, 0.01))
+p.seek(41)
+wait(0.3)
+assert near(wave.view[0], 0, 0.01), 'the view left the part the user looks at'
+w.seek(50)
+w._tick()
+until(lambda: near(wave.view[0], 49.36))
+w.set_loop(10, 30, True)
+wave.loop_btn.click()
+until(lambda: near(wave.view[1], 21.6) and near(wave.view[0], 9.2))
+w._keep_settings = True
+open_song(third)  # what happens after splitting: the view stays
+assert near(wave.view[1], 21.6)
+mouse(QEvent.MouseButtonPress, W / 2)  # a loop that goes on past the edge
+mouse(QEvent.MouseMove, W + 80)
+until(lambda: wave.view[0] + wave.view[1] > 40)
+mouse(QEvent.MouseButtonRelease, W + 80)
+assert near(w.loop_a, 20) and w.loop_b > 40, (w.loop_a, w.loop_b)
+wave.whole_btn.click()
+until(lambda: seen() == (0, 60))
+at = QPointF(W / 2, 60)
+qa.sendEvent(wave, QNativeGestureEvent(Qt.ZoomNativeGesture, QPointingDevice.primaryPointingDevice(), 2, at, at, at, 0.25,
+                                       QPointF()))
+assert near(wave.view[1], 48), 'pinching does not zoom'
+wave.zoom_reset()
+assert wave.whole_btn.isHidden()
+wave.in_btn.click()
+wave.in_btn.click()
+until(lambda: near(wave.view[1], 15))
+open_song(first)
+assert near(wave.view[1], 4) and not wave.in_btn.isEnabled(), 'another song starts with the whole song in view'
+print('zoom: all right')
 
 # a song that is gone, or is not music, gives a message instead of trouble
 broken = os.path.join(WORK, 'songs', 'Broken.mp3')

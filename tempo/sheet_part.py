@@ -47,7 +47,9 @@ class SheetPart:
         self._refresh_sheet()
 
     def _refresh_sheet(self):
-        """Fill the lead sheet window for the open song; find the chords first if that hasn't been done."""
+        """Fill the lead sheet window for the open song; find the chords first if that hasn't been done.
+        The waveform gets the bar lines, also when the window is closed."""
+        self.wave.set_bars(self._bar_lines())
         w = self.sheet_win
         if not w or not w.isVisible():
             return
@@ -82,6 +84,14 @@ class SheetPart:
         w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed,
                      can_split=not stems, sung=leadsheet.sung_words(lines, self.sheet) if lines else None)
         w.view.set_pos(self.player.position())
+
+    def _bar_lines(self):
+        """When each bar of the open song starts; empty without a lead sheet."""
+        s = self.song
+        data = ((self._analysis_of(s) or {}).get('sheet') or {}) if s else {}
+        if data.get('version') != leadsheet.VERSION:
+            return []
+        return [b['t'] for b in leadsheet.build(data, [], '', leadsheet.stored(s), self.player.duration)['bars']]
 
     def _timed_lyrics(self):
         """[(seconds, line), ...] of the open song; empty when its lyrics are not timed."""

@@ -1,18 +1,35 @@
 """The waveform with the playhead, the loop and the section markers."""
 import math
+import sys
 
-from PySide6.QtCore import QRectF, Qt, Signal
+import numpy as np
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from . import sections as sections_mod
-from .look import INK, LOOP, SOFT, fmt
+from .look import INK, LINE, LOOP, SOFT, fmt
+
+COLS = 1600  # columns the whole song is drawn from
+BUTTON_QSS = f"""
+QPushButton {{ background: #2a2624; border: 1px solid {LINE}; border-radius: 6px; padding: 0 7px; min-height: 0; font-size: 11px; font-weight: 600; }}
+QPushButton:hover {{ background: #3a3532; border-color: #5a534c; }}
+QPushButton:disabled {{ background: #211e1c; color: #5a534c; }}
+"""
+
+
+def columns(duration):
+    """How many peaks to keep of a song, for audio.peaks: 200 a second, enough for the closest zoom."""
+    return COLS * max(1, math.ceil(duration * 200 / COLS))
 
 
 class Waveform(QWidget):
     """The song's waveform with playhead and loop, plus a strip of section markers on top:
     click a section to play from it, double-click to loop it, drag a marker to move it,
-    right-click for rename / delete / add."""
+    right-click for rename / delete / add.
+
+    Zoom with a pinch, Ctrl + scroll or the buttons, down to CLOSEST seconds. `view` is the part that is shown
+    (first second, number of seconds); a strip at the bottom then shows where that is in the song."""
     seek = Signal(float)
     loop_selected = Signal(float, float)
     section_clicked = Signal(int)
@@ -21,6 +38,10 @@ class Waveform(QWidget):
     section_menu = Signal(int, float, object)
     find_sections = Signal()
     STRIP = 20
+    FOOT = 22  # the times, and below them the whole song when zoomed in
+    CLOSEST = 8.0
+    TIP = ('Click to jump. Drag to choose a passage to loop.\n%s to zoom.'
+           % ('Pinch, or ⌘ + scroll,' if sys.platform == 'darwin' else 'Ctrl + scroll, or pinch on a touchpad,'))
 
     def __init__(self):
         super().__init__()
@@ -31,6 +52,15 @@ class Waveform(QWidget):
         self.setMouseTracking(True)
         self.peaks = None
         self._bars = None
+        self._small = None  # the whole song in the strip at the bottom
+        self.bar_lines = []
+        self.view = (0.0, 0.0)
+        self._goal = self.view  # where the view is moving to
+        self._away = False  # the user looks at another part than the one that plays
+        self._grab = None  # dragging the strip at the bottom: seconds from the mouse to the start of the view
+        self._glide = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=180)
+        self._glide.valueChanged.connect(self._gliding)
+        self._edge = QTimer(self, interval=30, timeout=self._drag_on)  # dragging past the left or right edge
         self.dur = 0.0
         self.pos = 0.0
         self.loop = (None, None, False)
@@ -44,46 +74,253 @@ class Waveform(QWidget):
         self._hover_x = None  # mouse x over the waveform: shows where a click would play from
         self._hover_sec = -1  # section under the mouse in the marker strip
         self._hover_find = False
-        self.setToolTip('Click to jump. Drag to choose a passage to loop.')
+        self.setToolTip(self.TIP)
+        self.loop_btn, self.whole_btn, self.out_btn, self.in_btn = self.buttons = [
+            self._button(*x) for x in (('Zoom to loop', 'Show the loop as large as possible', self.zoom_loop),
+                                       ('Reset zoom', 'Show the whole song again', self.zoom_reset),
+                                       ('−', 'Zoom out', lambda: self.zoom(0.5, smooth=True)),
+                                       ('+', 'Zoom in', lambda: self.zoom(2, smooth=True)))]
+        self._place_buttons()
 
-    def set_data(self, peaks, dur):
+    def _button(self, text, tip, fn):
+        b = QPushButton(text, self, clicked=fn)
+        b.setToolTip(tip)
+        b.setFocusPolicy(Qt.NoFocus)  # Space stays play / pause
+        b.setCursor(Qt.ArrowCursor)
+        b.setStyleSheet(BUTTON_QSS)
+        return b
+
+    def _place_buttons(self):
+        """The buttons at the bottom right. + and − never move, so they can be clicked again and again."""
+        a, b, _ = self.loop
+        zoomed = self._goal[1] < self.dur
+        self.in_btn.setEnabled(self._goal[1] > self._closest() + 1e-6)
+        self.out_btn.setEnabled(zoomed)
+        x = self.width()
+        for btn, on in ((self.in_btn, self.dur), (self.out_btn, self.dur), (self.whole_btn, zoomed),
+                        (self.loop_btn, self.dur and a is not None and b is not None)):
+            btn.setVisible(bool(on))
+            if on:
+                w = 24 if len(btn.text()) == 1 else btn.sizeHint().width()
+                x -= w + 3
+                btn.setGeometry(x, self.height() - 20, w, 18)
+        self._free = x - 4  # up to here the bottom row is free
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place_buttons()
+
+    def set_data(self, peaks, dur, keep_view=False):
         self.peaks, self.dur = peaks, dur
-        self._bars = None
+        self._bars = self._small = None
+        self._drop_drag()
+        if keep_view:
+            self._show(self._goal)
+        else:
+            self._away = False
+            self._show((0.0, dur))
+
+    def set_bars(self, times):
+        """The bar lines, in seconds, for songs with a lead sheet."""
+        if times != self.bar_lines:
+            self.bar_lines = times
+            self.update()
+
+    # ---------- zoom ----------
+    def _closest(self):
+        return min(self.CLOSEST, self.dur)
+
+    def _zoomed(self):
+        return self.view[1] < self.dur
+
+    def _show(self, view, smooth=False):
+        """Show this part of the song, or the nearest that is allowed."""
+        span = max(self._closest(), min(self.dur, view[1]))
+        if span > 0.995 * self.dur:
+            span = self.dur
+        self._goal = (max(0.0, min(self.dur - span, view[0])), span)
+        self._glide.stop()
+        if smooth and self.isVisible():
+            self._from = self.view
+            self._glide.start()
+        else:
+            self.view = self._goal
+        self._place_buttons()
         self.update()
 
+    def _gliding(self, f):
+        if f >= 1:
+            self.view = self._goal
+        else:
+            f = f * f * (3 - 2 * f)
+            self.view = tuple(a + (b - a) * f for a, b in zip(self._from, self._goal))
+        self.update()
+
+    def _look(self, view, smooth=False):
+        """The user chose this part: stay there, also when the music plays somewhere else."""
+        self._show(view, smooth)
+        self._away = not self._in_goal(self.pos)
+
+    def _in_goal(self, t):
+        return self._goal[0] <= t <= self._goal[0] + self._goal[1]
+
+    def zoom(self, factor, x=None, smooth=False):
+        """Zoom in (factor above 1) or out. What is at x stays there; without x the playhead, or else the middle."""
+        if not self.dur:
+            return
+        a, span = self._goal if smooth else self.view
+        if x is not None:
+            at = max(0.0, min(1.0, x / max(1, self.width())))
+        else:
+            at = (self.pos - a) / span if a <= self.pos <= a + span else 0.5
+        new = max(self._closest(), min(self.dur, span / factor))
+        self._look((a + at * (span - new), new), smooth)
+
+    def zoom_reset(self):
+        self._look((0.0, self.dur), True)
+
+    def zoom_loop(self):
+        a, b, _ = self.loop
+        if a is not None and b is not None:
+            span = max(self._closest(), 1.08 * (b - a))
+            self._look(((a + b - span) / 2, span), True)
+
+    def follow(self):
+        """Go back to the playhead if the user was looking somewhere else."""
+        self._away = False
+
+    def _keep_up(self):
+        """While zoomed in, turn the page when the playhead leaves the view."""
+        if self._in_goal(self.pos):
+            self._away = False
+        elif not (self._away or self.drag or self._sdrag or self._grab is not None):
+            span = self._goal[1]
+            a, b, on = self.loop
+            if on and a <= self.pos <= b and b - a <= span:  # the whole loop fits: no more turning
+                self._show(((a + b - span) / 2, span), True)
+            else:
+                self._show((self.pos - 0.08 * span, span), True)
+
+    def event(self, e):
+        if e.type() == QEvent.NativeGesture and e.gestureType() == Qt.ZoomNativeGesture:  # pinch on a Mac
+            self.zoom(max(0.2, 1 + e.value()), e.position().x())
+            return True
+        return super().event(e)
+
+    def wheelEvent(self, e):
+        d, fine = e.angleDelta(), e.pixelDelta()
+        if e.modifiers() & Qt.ControlModifier:  # a pinch on a Windows touchpad arrives like this too
+            self.zoom(1.25 ** ((d.y() or d.x()) / 120), e.position().x())
+            return
+        dx = d.x()
+        if e.modifiers() & Qt.ShiftModifier and not dx:
+            dx = d.y()
+        elif abs(dx) <= abs(d.y()):
+            dx = 0
+        if not dx or not self._zoomed():
+            e.ignore()  # scrolls the page
+            return
+        px = fine.x() or dx / 120 * self.width() / 10
+        self._look((self.view[0] - px / max(1, self.width()) * self.view[1], self.view[1]))
+
+    def _in_overview(self, y):
+        return self._zoomed() and y >= self.height() - self.FOOT
+
+    def _overview_t(self, x):
+        return x / max(1, self._free) * self.dur
+
+    def _overview_x(self, t):
+        return t / self.dur * max(1, self._free)
+
+    def _drop_drag(self):
+        self.drag = self._sdrag = self._grab = None
+        self._edge.stop()
+
+    def _drag_on(self):
+        """The mouse is held past the edge while dragging: move the view along."""
+        x = self._edge_x
+        over = x - self.width() if x > self.width() else min(0, x)
+        if not over or not (self.drag or self._sdrag):
+            self._edge.stop()
+            return
+        a, span = self.view
+        self._look((a + max(-1.0, min(1.0, over / 100)) * 0.04 * span, span))
+        self._drag_to(x)
+
+    def _drag_to(self, x):
+        self._edge_x = x
+        if self._zoomed() and not 0 <= x <= self.width() and not self._edge.isActive():
+            self._edge.start()
+        if self._sdrag:
+            self._drag_t = self._t(x)
+        elif self.drag:
+            self.drag[2] = self._t(x)
+        self.update()
+
+    def _x(self, t):
+        return (t - self.view[0]) / self.view[1] * self.width() if self.view[1] else 0
+
     def _px(self, t):
-        return int(t / self.dur * self.width()) if self.dur else 0
+        return int(max(-1, min(self.width() + 1, self._x(t))))
 
     def set_pos(self, p):
         # Called 30 times a second: only redraw when the playhead actually moves a pixel,
         # so a paused song (or a slow one on a wide window) costs next to nothing.
         old, self.pos = self.pos, p
-        if self._px(p) != self._px(old):
+        if self._zoomed():
+            self._keep_up()
+        if self._px(p) != self._px(old) or (self._zoomed() and int(self._overview_x(p)) != int(self._overview_x(old))):
             self.update()
 
-    def _bar_images(self, W, H, mid, amp):
-        """The waveform bars drawn once in both colours (played and not yet played) and reused
-        until the song or the widget size changes."""
+    def _heights(self, view, W):
+        """The waveform bars of this part of the song on W pixels: (x of the first bar, how high each one is, 0..1).
+        There is one every 2 pixels, and they keep to the same places in the song, so they don't flicker when
+        the view moves."""
+        n = len(self.peaks)
+        step = 2 * view[1] / W
+        k = np.arange(int(view[0] / step), int((view[0] + view[1]) / step) + 1)
+        first = (k * step / self.dur * n + 1e-6).astype(np.int64)
+        k, first = k[first < n], first[first < n]
+        if not len(k):
+            return 0, first
+        width = max(1, round(min(step / self.dur, 1 / COLS) * n))  # never coarser than the whole song is drawn
+        ends = np.minimum(first + width, n)
+        tops = np.maximum.reduceat(np.append(self.peaks, 0), np.stack([first, ends], 1).ravel())[::2]
+        return int(round((k[0] * step - view[0]) / step * 2)), tops
+
+    def _bar_images(self, view, W, H, mid, amp, colors):
+        """The waveform bars drawn once in each colour."""
         dpr = self.devicePixelRatioF()
-        key = (W, H, dpr, id(self.peaks))
-        if self._bars is None or self._bars[0] != key:
-            n = len(self.peaks)
-            imgs = []
-            for col in (QColor(INK), QColor('#6f675d')):
-                pm = QPixmap(max(1, int(W * dpr)), max(1, int(H * dpr)))
-                pm.setDevicePixelRatio(dpr)
-                pm.fill(Qt.transparent)
-                q = QPainter(pm)
-                for i in range(0, W, 2):
-                    v = float(self.peaks[min(n - 1, int(i / W * n))]) * amp * 0.95 + 0.5
-                    q.fillRect(i, int(mid - v), 1, max(1, int(2 * v)), col)
-                q.end()
-                imgs.append(pm)
-            self._bars = (key, imgs[0], imgs[1])
-        return self._bars[1], self._bars[2]
+        x0, tops = self._heights(view, W)
+        imgs = []
+        for col in colors:
+            pm = QPixmap(max(1, int(W * dpr)), max(1, int(H * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.transparent)
+            q = QPainter(pm)
+            col = QColor(col)
+            for i, v in enumerate((tops * amp * 0.95 + 0.5).tolist()):
+                q.fillRect(x0 + 2 * i, int(mid - v), 1, max(1, int(2 * v)), col)
+            q.end()
+            imgs.append(pm)
+        return imgs
+
+    def _draw_bars(self, p, cache, view, y, W, H, mid, amp, colors, pos):
+        """Draw the waveform bars at height y, in the first colour up to pos and in the second after it. The images
+        are kept in the attribute called cache until the song, the view or the size changes."""
+        key = (view, W, H, mid, self.devicePixelRatioF(), id(self.peaks))
+        if getattr(self, cache) is None or getattr(self, cache)[0] != key:
+            setattr(self, cache, (key, self._bar_images(view, W, H, mid, amp, colors)))
+        played, rest = getattr(self, cache)[1]
+        pw = max(0, min(W, math.ceil((pos - view[0]) / view[1] * W)))  # columns before the playhead are "played"
+        for pm, a, b in ((played, 0, pw), (rest, pw, W)):
+            if b > a:
+                d = pm.devicePixelRatio()
+                p.drawPixmap(QRectF(a, y, b - a, H), pm, QRectF(a * d, 0, (b - a) * d, H * d))
 
     def set_loop(self, a, b, on):
         self.loop = (a, b, on)
+        self._place_buttons()
         self.update()
 
     def set_sections(self, items, source=''):
@@ -96,7 +333,7 @@ class Waveform(QWidget):
         self.update()
 
     def _t(self, x):
-        return max(0.0, min(1.0, x / max(1, self.width()))) * self.dur
+        return self.view[0] + max(0.0, min(1.0, x / max(1, self.width()))) * self.view[1]
 
     def _section_at(self, x):
         """Index of the marker label under x, else of the section containing x, else -1."""
@@ -114,13 +351,20 @@ class Waveform(QWidget):
         if not self.dur or e.button() != Qt.LeftButton:
             return
         x, y = e.position().x(), e.position().y()
+        if self._in_overview(y):
+            if x <= self._free:
+                t, (a, span) = self._overview_t(x), self.view
+                self._grab = t - a if a <= t <= a + span else span / 2
+                self._look((t - self._grab, span), True)
+            return
         if y < self.STRIP and not self.sections:
             if self._find_rect and self._find_rect.contains(e.position()) and not self.finding:
                 self.find_sections.emit()
             return
         if y < self.STRIP and self.sections:
             i = self._section_at(x)
-            on_pill = any(r.left() - 2 <= x <= r.right() + 2 for r, j in self._pills if j == i)
+            on_pill = any(r.left() - 2 <= x <= r.right() + 2 for r, j in self._pills if j == i) \
+                and self.sections[i]['t'] >= self.view[0]  # else only its name is in view, not where it starts
             self._sdrag = [i, x, on_pill, False]
             return
         self.drag = [x, self._t(x), self._t(x), False]
@@ -143,7 +387,10 @@ class Waveform(QWidget):
 
     def mouseMoveEvent(self, e):
         x, y = e.position().x(), e.position().y()
-        if not self.dur:
+        if self._grab is not None:
+            self._look((self._overview_t(x) - self._grab, self.view[1]))
+            return
+        if not self.dur or (self._in_overview(y) and not (self._sdrag or self.drag)):
             self._set_hover(None, -1, False)
         elif self._sdrag or self.drag:
             self._set_hover(None, self._sdrag[0] if self._sdrag else -1, False)
@@ -158,14 +405,12 @@ class Waveform(QWidget):
                 d[3] = True
                 self.setCursor(Qt.SizeHorCursor)
             if d[3]:
-                self._drag_t = self._t(x)
-                self.update()
+                self._drag_to(x)
             return
         if self.drag:
             if abs(x - self.drag[0]) > 6:
                 self.drag[3] = True
-            self.drag[2] = self._t(x)
-            self.update()
+            self._drag_to(x)
             return
         if y < self.STRIP and self.sections:
             i = self._section_at(x)
@@ -179,10 +424,16 @@ class Waveform(QWidget):
         elif y < self.STRIP and not self.sections:
             self.setToolTip('Find the song\'s sections (verse, chorus, ...) by listening to the music.'
                             '\nSongs with timed lyrics get them automatically.')
+        elif self._in_overview(y):
+            self.setToolTip('The whole song. Click or drag to look at another part.')
         else:
-            self.setToolTip('Click to jump. Drag to choose a passage to loop.')
+            self.setToolTip(self.TIP)
 
     def mouseReleaseEvent(self, e):
+        self._edge.stop()
+        if self._grab is not None:
+            self._grab = None
+            return
         if self._sdrag:
             d, self._sdrag = self._sdrag, None
             self.setCursor(Qt.PointingHandCursor)
@@ -204,7 +455,7 @@ class Waveform(QWidget):
         self.update()
 
     def contextMenuEvent(self, e):
-        if not self.dur:
+        if not self.dur or self._in_overview(e.pos().y()):
             return
         x = e.pos().x()
         i = self._section_at(x) if e.pos().y() < self.STRIP else -1
@@ -216,9 +467,12 @@ class Waveform(QWidget):
         W, H = self.width(), self.height()
         p.fillRect(0, 0, W, H, QColor('#1f1c1a'))
         S = self.STRIP
-        base, top = H - 22, S + 6
+        zoomed = self._zoomed()
+        foot = H - self.FOOT if zoomed else H  # the times are above this
+        gap = self._bar_gap()
+        base, top = foot - self.FOOT, S + (16 if gap else 6)
         mid, amp = (base + top) / 2, (base - top) / 2
-        x = (lambda t: t / self.dur * W) if self.dur else (lambda t: 0)
+        x = self._x
         # section strip
         p.fillRect(0, 0, W, S, QColor('#181614'))
         self._pills = []
@@ -253,6 +507,9 @@ class Waveform(QWidget):
             for k, sec in enumerate(secs):
                 x0 = int(x(sec['t']))
                 x1 = int(x(secs[k + 1]['t'])) if k + 1 < len(secs) else W
+                if x1 <= 0 or x0 >= W:
+                    continue
+                begins, x0, x1 = x0 >= 0, max(0, x0), min(W, x1)
                 col = QColor(sections_mod.color_for(sec['name']))
                 hot = k == self._hover_sec
                 band = QColor(col)
@@ -264,7 +521,8 @@ class Waveform(QWidget):
                     p.fillRect(x0, S, max(1, x1 - x0), base + 3 - S, wash)
                 line = QColor(col)
                 line.setAlpha(230 if hot else 110)
-                p.fillRect(x0, 0, 2 if hot else 1, base + 3, line)
+                if begins:
+                    p.fillRect(x0, 0, 2 if hot else 1, base + 3, line)
                 text = sec['name']
                 room = x1 - x0 - 6
                 if fm.horizontalAdvance(text) + 12 > room:
@@ -289,43 +547,44 @@ class Waveform(QWidget):
         a, b, on = self.loop
         if self.drag and self.drag[3]:
             a, b, on = min(self.drag[1:3]), max(self.drag[1:3]), True
-        if a is not None and b is not None:
-            p.fillRect(int(x(a)), S, max(1, int(x(b) - x(a))), base + 3 - S,
+        if a is not None and b is not None and x(b) >= 0 and x(a) <= W:
+            la, lb = max(0, int(x(a))), min(W, int(x(b)))
+            p.fillRect(la, S, max(1, lb - la), base + 3 - S,
                        QColor(76, 201, 240, 60) if on else QColor(255, 255, 255, 18))
         if self.peaks is not None and len(self.peaks):
-            played, rest = self._bar_images(W, H, mid, amp)
-            pw = max(0, min(W, math.ceil(x(self.pos))))  # columns i < playhead are "played"
-            if pw < W:
-                p.drawPixmap(QRectF(pw, 0, W - pw, H), rest, QRectF(pw * rest.devicePixelRatio(), 0,
-                             (W - pw) * rest.devicePixelRatio(), H * rest.devicePixelRatio()))
-            if pw > 0:
-                p.drawPixmap(QRectF(0, 0, pw, H), played, QRectF(0, 0, pw * played.devicePixelRatio(),
-                             H * played.devicePixelRatio()))
+            if gap:
+                self._draw_bar_lines(p, gap, S, base)
+            self._draw_bars(p, '_bars', self.view, 0, W, H, mid, amp, (INK, '#6f675d'), self.pos)
+            if zoomed:
+                self._draw_overview(p, foot)
         p.setPen(QColor('#7d756a'))
         f = QFont()
         f.setPointSize(9)
         p.setFont(f)
         if self.dur:
-            step = next(s_ for s_ in (5, 10, 15, 30, 60, 120, 300, 600) if W / (self.dur / s_) > 60)
-            t = 0.0
-            while t <= self.dur:
+            a0, span = self.view
+            step = next((s_ for s_ in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600) if W / (span / s_) > 60), 1200)
+            end = W if zoomed else self._free
+            t = math.ceil(a0 / step) * step
+            while t <= a0 + span:
                 tx = int(x(t))
-                if tx < W - 30:
+                if tx < end - 30:
                     p.drawLine(tx, base + 2, tx, base + 6)
-                    p.drawText(tx + 3, H - 4, fmt(t))
+                    p.drawText(tx + 3, foot - 4, fmt(t))
                 t += step
         pen = QPen(QColor(LOOP))
         pen.setWidth(2)
         p.setPen(pen)
         if not (self.drag and self.drag[3]):
             for t, lab in ((self.loop[0], 'A'), (self.loop[1], 'B')):
-                if t is not None:
+                if t is not None and -1 <= x(t) <= W:
                     p.drawLine(int(x(t)), S, int(x(t)), base + 3)
                     p.drawText(int(min(W - 12, x(t) + 4)), S + 14, lab)
         pen = QPen(QColor('#ff4d6d'))
         pen.setWidth(3)
         p.setPen(pen)
-        p.drawLine(int(x(self.pos)), 0, int(x(self.pos)), base + 3)
+        if -2 <= x(self.pos) <= W + 2:
+            p.drawLine(int(x(self.pos)), 0, int(x(self.pos)), base + 3)
         if self._hover_x is not None and self.dur and not self.drag:
             # ghost playhead: where playback would start if you click here
             hx = int(max(0, min(W - 1, self._hover_x)))
@@ -350,3 +609,46 @@ class Waveform(QWidget):
             p.drawText(r, Qt.AlignCenter, text)
             p.setRenderHint(QPainter.Antialiasing, False)
         p.end()
+
+    def _bar_gap(self):
+        """Pixels from one bar line to the next, or 0 when they are too close together to show."""
+        if len(self.bar_lines) < 2 or not self._zoomed():
+            return 0
+        gap = (self.bar_lines[-1] - self.bar_lines[0]) / (len(self.bar_lines) - 1) / self.view[1] * self.width()
+        return gap if gap >= 14 else 0
+
+    def _draw_bar_lines(self, p, gap, top, base):
+        """The bar lines, numbered as in the lead sheet as often as there is room."""
+        f = QFont()
+        f.setPixelSize(10)
+        p.setFont(f)
+        every = next((n for n in (1, 2, 4) if n * gap >= 34), 4)
+        ends = [self._x(t) for t in self.loop[:2] if t is not None]
+        for i, t in enumerate(self.bar_lines):
+            bx = int(self._x(t))
+            if not -1 <= bx <= self.width():
+                continue
+            p.fillRect(bx, top, 1, base + 3 - top, QColor(255, 255, 255, 46 if i % every == 0 else 26))
+            if i % every == 0 and not any(-14 < e_ - bx < 24 for e_ in ends):  # there it says A or B
+                p.setPen(QColor(SOFT))
+                p.drawText(bx + 4, top + 12, str(i + 1))
+
+    def _draw_overview(self, p, top):
+        """The whole song in a thin strip, with a frame around the part that is shown above it."""
+        W, H = max(1, self._free), self.FOOT - 4
+        y, at = top + 2, self._overview_x
+        p.fillRect(0, y, W, H, QColor('#181614'))
+        a, b, on = self.loop
+        if a is not None and b is not None:
+            p.fillRect(QRectF(at(a), y, max(1, at(b) - at(a)), H), QColor(76, 201, 240, 80 if on else 40))
+        self._draw_bars(p, '_small', (0.0, self.dur), y, W, H, H / 2, H / 2 - 1, ('#a59d91', '#5a534c'), self.pos)
+        r = QRectF(at(self.view[0]), y, max(6, at(self.view[1])), H)
+        r.moveRight(min(W, r.right()))
+        p.fillRect(QRectF(0, y, r.left(), H), QColor(20, 18, 16, 130))
+        p.fillRect(QRectF(r.right(), y, W - r.right(), H), QColor(20, 18, 16, 130))
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(QColor(INK), 1))
+        p.setBrush(QColor(255, 255, 255, 28))
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        p.fillRect(QRectF(at(self.pos) - 1, y, 2, H), QColor('#ff4d6d'))
