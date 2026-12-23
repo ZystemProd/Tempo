@@ -23,7 +23,7 @@ Tempo checks for new versions itself: click **Updates** in the toolbar.
 
 ## Publishing a new version
 
-Raise `__version__` in `tempo/__init__.py` and push to `main`. GitHub Actions tags the version (`v1.2.3`), builds the app and the splitter add-on for the computers listed under `build` in `packaging/targets.json`, and publishes the release automatically (apps after about 5 minutes, add-on a few minutes later). Tempo's **Updates** button finds it from then on.
+Add what is new to `WHATS-NEW.md`, in plain words: Tempo shows it in its update window. Then raise `__version__` in `tempo/__init__.py` and push to `main`. GitHub Actions tags the version (`v1.2.3`), builds the app and the splitter add-on for the computers listed under `build` in `packaging/targets.json`, and publishes the release automatically (apps after about 5 minutes, add-on a few minutes later). Tempo's **Updates** button finds it from then on.
 
 Pushes that don't change the version don't publish anything.
 

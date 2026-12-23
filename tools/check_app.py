@@ -21,7 +21,11 @@ from PySide6.QtGui import QMouseEvent, QNativeGestureEvent, QPointingDevice, QWh
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox  # noqa: E402
 
 import sandbox  # noqa: E402
-from tempo import addons, app as tapp, audio, lyrics, updater  # noqa: E402
+from tempo import __version__, addons, app as tapp, audio, lyrics, updater  # noqa: E402
+from tempo.dialogs import UpdateDialog  # noqa: E402
+
+sys.path.insert(0, os.path.join(ROOT, 'packaging'))
+import notes  # noqa: E402
 
 sandbox.separate(tapp, os.path.join(WORK, 'library'))
 SR = 44100
@@ -75,6 +79,19 @@ newest, before = release('1.12.0', 'other'), release('1.11.0', 'mine')
 updater.latest_release, updater.releases = lambda: newest, lambda: [newest, before, release('1.8.0', 'mine')]
 found = updater.find_update()
 assert (found['tag_name'], found['_plan']) == ('v1.11.0', 'code'), 'the newest version this computer can use is not found'
+assert found['_changes'] == []
+# what is new, also in the versions in between, without what GitHub adds
+old = release('1.10.0', 'mine')
+before['body'] = "## What's Changed\n* Zoom in by @Someone in https://github.com/a/b/pull/26\n\n**Full Changelog**: https://github.com/a/b"
+old['body'] = '- Notes. For the *sung* melody.\n\n## New Contributors\n* @Someone made their first contribution'
+updater.releases = lambda: [newest, before, old, dict(release('1.8.0', 'mine'), body='- Known already')]
+told = [('1.11.0', ['Zoom in']), ('1.10.0', ['Notes. For the *sung* melody.'])]
+assert updater.find_update()['_changes'] == told, updater.find_update()['_changes']
+updater.latest_release = lambda: before
+assert updater.find_update()['_changes'] == told
+updater.releases = lambda: 1 / 0  # the list of versions can't be read: the update is still offered
+assert updater.find_update()['_changes'] == told[:1]
+assert updater.note_lines(notes.notes(__version__)), 'WHATS-NEW.md says nothing about this version'
 updater.install_code_update(found)
 code = os.path.join(WORK, 'data', 'code')
 active = lambda: json.load(open(os.path.join(code, 'active.json')))
@@ -147,6 +164,12 @@ def wait(seconds):
 
 QApplication.setApplicationName('Tempo')
 qa = QApplication([])
+for many in ([], told, [('2.0', ['A <change> & more. Why it is good, in some more words than fit on one line.'] * 30)]):
+    d = UpdateDialog(None, '2.0', '1.0', many, 'A quick update.')
+    d.show()
+    qa.processEvents()
+    assert not d.grab().isNull() and d.height() < 640, 'the update window is too tall'
+    d.close()
 w = tapp.MainWindow()
 w.analyzer.add = lambda *a, **k: None
 w.show()

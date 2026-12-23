@@ -46,6 +46,12 @@ QStatusBar {{ color: {SOFT}; }}
 QLabel#big {{ font-size: 34px; font-weight: 700; }}
 QLabel#title {{ font-size: 19px; font-weight: 700; }}
 QLabel#soft {{ color: {SOFT}; }}
+QFrame#updateHead {{ background: {ACC}; }}
+QLabel#updateTitle {{ color: white; font-size: 22px; font-weight: 700; }}
+QLabel#updateSub {{ color: #ffd9e3; }}
+QDialog#update, QDialog#update QScrollArea, QWidget#updateList {{ background: {PANEL}; }}
+QDialog#update QPushButton {{ padding: 6px 16px; }}
+QDialog#update QPushButton#accent:hover {{ background: #de2a5d; }}
 QLabel#time {{ font-size: 18px; font-weight: 600; }}
 QListWidget#lyrics {{ background: {BG}; border: 0; font-size: 16px; }}
 QListWidget#lyrics::item {{ padding: 4px 2px; border-radius: 0; }}

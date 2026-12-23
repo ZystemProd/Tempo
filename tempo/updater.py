@@ -81,16 +81,41 @@ def find_update():
         return latest
     kind = plan(latest)
     if kind:
-        return dict(latest, _plan=kind)
-    for rel in releases():
+        try:
+            rels = releases()
+        except Exception:  # the update works without the notes of the versions in between
+            rels = [latest]
+        return dict(latest, _plan=kind, _changes=changes(latest, rels))
+    rels = releases()
+    for rel in rels:
         if not is_newer(rel.get('tag_name', '')):
             break
         if rel.get('tag_name') == latest.get('tag_name'):
             continue
         kind = plan(rel)
         if kind:
-            return dict(rel, _plan=kind)
+            return dict(rel, _plan=kind, _changes=changes(rel, rels))
     return latest
+
+
+def note_lines(body):
+    """The changes listed in a release's text, without what GitHub adds to it: headings, names and links."""
+    lines = []
+    for line in re.split(r'^#+ *New Contributors', body or '', flags=re.M)[0].splitlines():
+        m = re.match(r'\s*[-*•] +(.+)', line)
+        if m:
+            text = re.sub(r' by @\S+ in https?://\S+$', '', m.group(1).strip())
+            lines.append(text.replace('**', '').replace('`', ''))
+    return lines
+
+
+def changes(rel, rels):
+    """What is new for this computer in rel and in the versions that were skipped, newest first:
+    [(version, [change, ...]), ...]"""
+    newest = version_tuple(rel.get('tag_name', ''))
+    between = [r for r in rels if is_newer(r.get('tag_name', '')) and version_tuple(r.get('tag_name', '')) < newest]
+    found = [(r.get('tag_name', '').lstrip('v'), note_lines(r.get('body'))) for r in [rel] + between]
+    return [(version, lines) for version, lines in found if lines]
 
 
 def _asset(rel, name):
