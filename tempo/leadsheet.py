@@ -8,6 +8,7 @@ The user's changes are stored per song: {'meter': beats per bar, 'shift': beats,
 'bar_lines': [seconds where a new bar starts], 'chords': [[bar start in seconds, 'G A/C#'], ...]}.
 Chords are always stored in the key of the recording and shown in the key that is playing.
 """
+import bisect
 import json
 import re
 
@@ -261,6 +262,17 @@ def note_names(key, semis=0):
     return _SHARP
 
 
+def key_signature(key, semis=0):
+    """Sharps (above 0) or flats (below 0) of the key after transposing; 0 when the key is not known."""
+    m = _KEY.match(key or '')
+    if not m:
+        return 0
+    rest = m.group(3)
+    minor = rest.lower().startswith('min') or rest.strip() == 'm' or rest.startswith('moll')
+    tonic = _PC[m.group(1).upper()] + _acc(m.group(2)) + semis + (3 if minor else 0)
+    return (0, -5, 2, -3, 4, -1, -6, 1, -4, 3, -2, 5)[tonic % 12]
+
+
 def display(label, names=_MIXED, semis=0):
     """'A:maj/3' (as recognised) or 'A/C#' (as typed) -> 'A/C#', transposed by semis."""
     if label in ('N', 'N.C.', ''):
@@ -422,6 +434,38 @@ def build(sheet, sections, source, mine, duration):
     auto = bars_per_row([s['b'] - s['a'] for s in out['sections']])
     out['per_row'] = mine.get('per_row') or auto
     out['auto_per_row'] = auto
+    return out
+
+
+def words_in_bars(lines, offset, bars):
+    """Timed lyrics divided over the bars: -> for every bar None or (beat, text).
+    Only the start of a line is known, so the time of each word in it is worked out from the length of the line."""
+    out = [None] * len(bars)
+    if not bars:
+        return out
+    starts = [b['t'] for b in bars]
+    lines = sorted((t + offset, text.strip()) for t, text in lines if t is not None)
+    for k, (t, text) in enumerate(lines):
+        if not re.search(r'\w', text) or t >= bars[-1]['end']:
+            continue
+        gap = lines[k + 1][0] - t if k + 1 < len(lines) else 1e9
+        words = text.split()
+        size = sum(len(w) + 1 for w in words)
+        length = min(0.9 * gap, 0.11 * size)
+        i = max(0, bisect.bisect_right(starts, t) - 1)
+        if i + 1 < len(bars) and starts[i + 1] - t < 0.4 * (bars[i]['end'] - bars[i]['t']) / bars[i]['beats']:
+            t = starts[i + 1]  # just before a bar line: it belongs to the next bar
+        done = 0
+        for w in words:
+            at = t + length * done / size
+            done += len(w) + 1
+            i = max(0, bisect.bisect_right(starts, at + 0.02) - 1)
+            b = bars[i]
+            if out[i]:
+                out[i] = (out[i][0], out[i][1] + ' ' + w)
+            else:
+                beat = b['beats'] * (at - b['t']) / (b['end'] - b['t'])
+                out[i] = (min(b['beats'] - 1.0, max(0.0, beat)), w)
     return out
 
 
