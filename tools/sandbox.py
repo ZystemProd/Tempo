@@ -29,5 +29,8 @@ def separate(app, folder):
     """Give tempo.app its library and settings in this folder."""
     from PySide6.QtCore import QSettings
     os.makedirs(folder, exist_ok=True)
-    app.data_dir = lambda: folder
+    real = app.data_dir
+    for module in list(sys.modules.values()):  # every part of Tempo that asks for the folder
+        if getattr(module, 'data_dir', None) is real:
+            module.data_dir = lambda: folder
     app.QSettings = lambda *a: QSettings(os.path.join(folder, 'settings.ini'), QSettings.IniFormat)
