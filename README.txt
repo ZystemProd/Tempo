@@ -103,7 +103,7 @@ Player (double-click a song)
     of the bar, and it is not in the PDF or MusicXML file.
     It looks like a printed lead sheet. Once a song is split into instruments,
     Tempo also writes out the sung melody. Expect some wrong notes: about
-    8 of 10 were right in the song it was tested on. Right-click a bar and
+    7 of 10 were right in the songs it was tested on. Right-click a bar and
     choose "Change melody..." to correct it; "Melody" turns the notes off. Low
     voices are written an octave higher than they sound. Bars where nobody
     sings, and songs that are not split, have a slash on every beat. Songs with timed lyrics have

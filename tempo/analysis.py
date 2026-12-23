@@ -358,14 +358,15 @@ def _band(folder):
 
 def _melody(folder, mono, res):
     """The sung melody for the lead sheet and how clearly its notes begin (see melody.py), or None when the song is not split."""
-    from . import chords, melody
+    from . import chord_names, chords, melody
     file = find_stem(folder, 'vocals') if folder else None
     if not file:
         return None
     try:
         song = json.loads(os.environ.get('TEMPO_SONG') or '{}')
         return melody.find(decode(file, melody.SR).mean(axis=1), res['sheet']['beats'], song.get('key') or res['key'],
-                           chords.tuning(mono) / 3, song.get('lyrics') or ())
+                           chords.tuning(mono) / 3, song.get('lyrics') or (),
+                           [(t, chord_names.notes(label)) for t, label in res['sheet']['chords']])
     except Exception:
         return [], []  # the chords are worth having without the melody
 

@@ -37,13 +37,15 @@ song = os.path.join(WORK, 'songs', 'Check.wav')
 os.makedirs(os.path.dirname(song))
 audio.write_wav(song, np.stack([mono, mono], 1), SR)
 
-# somebody sings on top of it: a voice-like tone with some vibrato, four notes to a bar and a rest at the end
+# somebody sings on top of it: a voice-like tone that slides up to every note from more than a semitone below, with
+# some vibrato, four notes to a bar and a rest at the end
 TUNE = [60, 64, 67, 64, 65, 69, 69, 67, 67, 71, 74, 71, 72, 67, 64, 60]
 stems = os.path.join(WORK, 'stems')
 voice, at = np.zeros(len(mono)), np.arange(int(0.42 * SR)) / SR
 for k in range(16, 4 * BARS - 8):
     f = 440 * 2 ** ((TUNE[k % 16] - 69) / 12)
-    phase = 2 * np.pi * f * at + 0.03 * f / 5.5 * np.sin(2 * np.pi * 5.5 * at)
+    slide = 2 ** (-1.4 * np.clip(1 - at / 0.13, 0, 1) / 12)
+    phase = 2 * np.pi * f * np.cumsum(slide) / SR + 0.03 * f / 5.5 * np.sin(2 * np.pi * 5.5 * at)
     tone = sum(np.sin(h * phase) / h ** 1.5 for h in range(1, 9)) * np.minimum(1, np.minimum(at, at[::-1]) / 0.03)
     voice[k * SR // 2:k * SR // 2 + len(at)] += 0.2 * tone
 os.makedirs(stems)

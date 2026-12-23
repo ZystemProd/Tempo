@@ -9,6 +9,9 @@ _QUALITY = {'maj': '', 'min': 'm', 'sus4': 'sus4', 'sus2': 'sus2', 'dim': 'dim',
             'maj7': 'maj7', 'min7': 'm7', 'hdim7': 'm7b5', 'dim7': 'dim7', 'sus4(b7)': '7sus4', '9': '9',
             'maj9': 'maj9', 'min9': 'm9'}
 _BASS = {'2': 2, 'b3': 3, '3': 4, '5': 7, 'b7': 10}
+_NOTES = {'maj': (0, 4, 7), 'min': (0, 3, 7), 'sus4': (0, 5, 7), 'sus2': (0, 2, 7), 'dim': (0, 3, 6), 'aug': (0, 4, 8),
+          '7': (0, 4, 7, 10), 'maj7': (0, 4, 7, 11), 'min7': (0, 3, 7, 10), 'hdim7': (0, 3, 6, 10), 'dim7': (0, 3, 6, 9),
+          'sus4(b7)': (0, 5, 7, 10), '9': (0, 2, 4, 7, 10), 'maj9': (0, 2, 4, 7, 11), 'min9': (0, 2, 3, 7, 10)}
 _CHORD = re.compile(r'^([A-Ha-h])([#b♯♭]?)([^/\s]*)(?:/([A-Ha-h])([#b♯♭]?))?$')
 _KEY = re.compile(r'^\s*([A-Ga-g])([#b♯♭]?)\s*(.*)$')
 
@@ -62,6 +65,16 @@ def display(label, names=_MIXED, semis=0):
     if m.group(4):
         out += '/' + names[(_PC[m.group(4).upper()] + _acc(m.group(5)) + semis) % 12]
     return out
+
+
+def notes(label):
+    """The notes of a recognised chord, counted from C: 'A:min/b7' -> {9, 0, 4, 7}. Empty for no chord."""
+    root, _, q = label.partition(':')
+    q, _, bass = q.partition('/')
+    if root not in _MIXED or q not in _NOTES:
+        return set()
+    r = _MIXED.index(root)
+    return {(r + i) % 12 for i in _NOTES[q] + ((_BASS[bass],) if bass else ())}
 
 
 def typed(text, semis=0):
