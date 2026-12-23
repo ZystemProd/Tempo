@@ -94,9 +94,11 @@ Player (double-click a song)
     8 of 10 were right in the song it was tested on. Right-click a bar and
     choose "Change melody..." to correct it; "Melody" turns the notes off. Low
     voices are written an octave higher than they sound. Bars where nobody
-    sings, and songs that are not split, have a slash on every beat. Songs with timed lyrics have the words under
-    the bars ("Lyrics" turns them off). Only the start of each line is known, so
-    a word can end up in the bar beside its own. "Export" saves the sheet as a
+    sings, and songs that are not split, have a slash on every beat. Songs with timed lyrics have
+    the words under the bars ("Lyrics" turns them off). With the melody shown,
+    each syllable stands under the note it is sung on; about 8 of 10 were right
+    in the song it was tested on. Without it only the start of each line is
+    known, so a word can end up in the bar beside its own. "Export" saves the sheet as a
     PDF on A4 pages, to print it or give it to a student, or as MusicXML.
     MusicXML is for MuseScore, Sibelius, Dorico or Finale, to change it there:
     the bars, chords, notes, sections and words as you see them, with repeat

@@ -11,14 +11,14 @@ find() goes from the separated vocals to notes in three steps:
 
 A melody is a list of [tick, ticks, midi], sorted and without overlaps. There are 12 ticks in a beat, counted from the
 first beat of the sheet; midi is the note that sounds, in the key of the recording. What lies between two notes is a rest.
+Next to it stands how clearly a new syllable begins on every note, 0..100, for words.align().
 """
 import os
 import re
-import unicodedata
 
 import numpy as np
 
-from . import progress
+from . import progress, words
 
 SR = 16000
 HOP = 256
@@ -228,40 +228,12 @@ def segment(pitch, sure, new, tune, inside=None, more=0.0):
 
 
 # ---------------------------------------------------------------- the words
-def language(text):
-    """'en' or 'fr', which have silent letters, or ''."""
-    words = re.findall(r"[^\W\d_]+", text.lower())
-    share = lambda common: sum(w in common for w in words) / max(1, len(words))
-    en, fr = share({'the', 'you', 'and', 'i', 'to', 'my', 'it', 'of'}), share({'je', 'et', 'les', 'le', 'la', 'des', 'est', 'tu', 'un'})
-    return '' if max(en, fr) < 0.08 else 'en' if en >= fr else 'fr'
-
-
-def syllables(text, lang=''):
-    """About how many syllables this text has."""
-    n = 0
-    for w in re.split(r'[\s\-–—,.!?;:"()“”]+', unicodedata.normalize('NFC', text.lower())):
-        w = re.sub(r"[^\w']", '', w).replace("'", '')
-        if not w:
-            continue
-        signs = len(re.findall('[\u3040-\u30ff\u4e00-\u9fff]', w))
-        k = signs or len(re.findall('[aeiouyåäöáàâéèêëíîïóôúùûüœæø]+', w))
-        if lang == 'en':
-            if k > 1 and not re.search('[^aeiouyl]les?$', w) and re.search('([^aeiouy]e|[^aeiouytd]ed|[^aeiouyscxzg]es)$', w):
-                k -= 1
-            if not re.search('tion|sion|cious|qu|gu|ious', w):
-                k += len(re.findall('(?:ia|io|eo|ua|ying|eing|uing)(?!n?s?$)', w))
-        elif lang == 'fr' and k > 1 and re.search('[^aeiouy](e|es|ent)$', w):
-            k -= 1
-        n += max(1, k)
-    return n
-
-
 def _with_words(find, frames, lines):
     """find(more) -> notes. lines: [(seconds, text), ...]. Listen harder in the lines with too few notes."""
     more = np.zeros(frames)
-    lang = language(' '.join(text for _, text in lines))
+    lang = words.language(' '.join(text for _, text in lines))
     times = [t for t, _ in lines] + [frames * STEP]
-    todo = [(t - 0.3, min(end, t + 12) - 0.3, syllables(re.sub(r'\([^)]*\)', '', text), lang))
+    todo = [(t - 0.3, min(end, t + 12) - 0.3, len(words.syllables(re.sub(r'\([^)]*\)', '', text), lang)))
             for (t, text), end in zip(lines, times[1:]) if text.strip()]
     notes = find(more)
     for _ in range(5):
@@ -282,9 +254,9 @@ _GRIDS = (((0, 12), 0.0), ((0, 6, 12), 0.25), ((0, 3, 6, 9, 12), 1.2), ((0, 4, 8
 def _without_strays(notes):
     """Leave out short notes far away from the others: overtones, or another instrument that came through."""
     for _ in range(3):
-        q = [m for _, _, m in notes]
+        q = [x[2] for x in notes]
         keep = []
-        for i, (a, b, m) in enumerate(notes):
+        for i, (a, b, m, _) in enumerate(notes):
             near = q[max(0, i - 4):i] + q[i + 1:i + 5]
             far = abs(m - np.median(near)) if near else 0
             keep.append(far <= 12 and (far < 9 or b - a >= 0.2))
@@ -293,16 +265,17 @@ def _without_strays(notes):
 
 
 def on_beats(notes, beats):
-    """notes: [(start, end, midi), ...] in seconds. -> the melody: [[tick, ticks, midi], ...]"""
+    """notes: [(start, end, midi, how clearly it begins), ...] in seconds. -> the melody: [[tick, ticks, midi], ...],
+    and how clearly every note of it begins"""
     beats = np.asarray(beats, dtype=np.float64)
     notes = _without_strays(notes)
     if len(beats) < 2 or not notes:
-        return []
+        return [], []
     place = lambda t: np.interp(t, beats, np.arange(len(beats)))
     length = float(np.median(np.diff(beats)))
     # many singers are a little behind the beat all the time
     grid = 2 if length < 0.4 else 4
-    late = np.angle(np.mean(np.exp(2j * np.pi * grid * place([a for a, _, _ in notes])))) / (2 * np.pi * grid) * length
+    late = np.angle(np.mean(np.exp(2j * np.pi * grid * place([x[0] for x in notes])))) / (2 * np.pi * grid) * length
     s, e = (place([x[k] - late for x in notes]) for k in (0, 1))
     beat, at = np.floor(s + 0.125).astype(int), np.zeros(len(notes), dtype=int)
     for n in np.unique(beat):  # the grid that fits the notes of this beat best
@@ -319,34 +292,39 @@ def on_beats(notes, beats):
                 best = cost, q
         at[here] = n * TICKS + best[1]
     single = []
-    for tick, a, b, (_, _, m) in zip(at, s, e, notes):
-        new = (int(tick), b * TICKS, m, b - a)
+    for tick, a, b, (_, _, m, clear) in zip(at, s, e, notes):
+        new = (int(tick), b * TICKS, m, b - a, clear)
         if single and tick <= single[-1][0]:  # two notes in one place: keep the longer one
             if new[3] > single[-1][3]:
                 single[-1] = new
         else:
             single.append(new)
-    out = []
-    for k, (tick, end, m, _) in enumerate(single):
+    out, begins = [], []
+    for k, (tick, end, m, _, clear) in enumerate(single):
         following = single[k + 1][0] if k + 1 < len(single) else 10 ** 9
         stop = min(following, max(tick + 3, int(round(end / 6) * 6)))
+        beat_end = (tick // TICKS + 1) * TICKS
+        if tick % 6 in (2, 4) and stop < beat_end:  # part of a triplet
+            stop = min(following, tick + 4 if stop <= tick + 4 else beat_end)
         if following - stop <= 6 or (following - stop < 12 and stop - tick < 12):
             stop = following  # no tiny rests
         if tick >= 0:
             out.append([tick, stop - tick, m])
-    return out
+            begins.append(clear)
+    return out, begins
 
 
 def find(voice, beats, key='', tune=0.0, lines=()):
     """voice: the separated vocals, float32 at SR. beats: from the lead sheet, in seconds. tune: how far the band is
-    from A = 440, in semitones. lines: timed lyrics [(seconds, text), ...]. -> the melody"""
+    from A = 440, in semitones. lines: timed lyrics [(seconds, text), ...]. -> what on_beats() returns"""
     voice = np.asarray(voice, dtype=np.float32)
     if len(voice) < SR or np.abs(voice).max() < 1e-3:
-        return []
+        return [], []
     pitch, sure, new = listen(voice)
     inside = scale(key)
     tuning = _drift(pitch, sure, tune, inside)
     notes = _with_words(lambda more: segment(pitch, sure, new, tuning, inside, more), len(pitch), sorted(lines))
-    out = on_beats([(a * STEP, b * STEP, m) for a, b, m in notes], beats)
+    clear = lambda a: int(round(100 / (1 + np.exp(-1.0 - new[max(0, a - 3):a + 4].max()))))
+    out = on_beats([(a * STEP, b * STEP, m, clear(a)) for a, b, m in notes], beats)
     progress.tick()
     return out

@@ -357,7 +357,7 @@ def _band(folder):
 
 
 def _melody(folder, mono, res):
-    """The sung melody for the lead sheet (see melody.py), or None when the song is not split."""
+    """The sung melody for the lead sheet and how clearly its notes begin (see melody.py), or None when the song is not split."""
     from . import chords, melody
     file = find_stem(folder, 'vocals') if folder else None
     if not file:
@@ -367,7 +367,7 @@ def _melody(folder, mono, res):
         return melody.find(decode(file, melody.SR).mean(axis=1), res['sheet']['beats'], song.get('key') or res['key'],
                            chords.tuning(mono) / 3, song.get('lyrics') or ())
     except Exception:
-        return []  # the chords are worth having without the melody
+        return [], []  # the chords are worth having without the melody
 
 
 def analyze(path, sections=False):
@@ -396,7 +396,7 @@ def analyze(path, sections=False):
             _agree(res)
             sung = _melody(stems, mono, res)
             if sung is not None:
-                res['sheet']['melody'] = sung
+                res['sheet']['melody'], res['sheet']['begins'] = sung
         except Exception as e:
             res['sheet_error'] = str(e) or type(e).__name__
     return res

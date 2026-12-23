@@ -25,21 +25,30 @@ class Notes:
     """The notes of one bar between x = first and last. Heights are counted from the top line of the staff, in the
     units of the design; s scales them."""
 
-    def __init__(self, events, beats, first, last, s):
-        """events: from notation.written()."""
+    def __init__(self, events, beats, first, last, s, texts=()):
+        """events: from notation.written(). texts: for every line of words under the notes [(beat, room it needs), ...]."""
         self.events, self.s = events, s
-        self.last = last
-        self._across(beats, first, last)
+        self.beats, self.first, self.last = beats, first, last
+        self._across(beats, first, last, texts)
         self._upright()
         self.top, self.bottom = self._reach()
 
     # ---------- from left to right ----------
-    def _across(self, beats, first, last):
+    def _across(self, beats, first, last, texts):
         """Long notes get more room than short ones, but no note gets less than it needs."""
         s = self.s
         before = [(9.5 if e['sign'] is not None else 0) for e in self.events]
         need = [HEAD + 3.5 + (5 if e['dots'] else 0) + (6 if e['value'] in notation.BEAMS and e['group'] is None
                                                        and e['midi'] is not None else 0) for e in self.events]
+        starts = [e['at'] for e in self.events]
+        place = lambda beat: max(0, bisect.bisect_right(starts, beat * notation.BEAT + 0.01) - 1)
+        for text in texts:
+            for k, (beat, wide) in enumerate(text):
+                a, b = place(beat), place(text[k + 1][0]) if k + 1 < len(text) else len(need)
+                if b > a:
+                    short = wide - sum(need[a:b]) - sum(before[a + 1:b + 1])
+                    for i in range(a, b) if short > 0 else ():
+                        need[i] += short / (b - a)
         share = [e['ticks'] ** 0.65 for e in self.events]
         free = (last - first) / s - sum(before) - sum(need)
         self.tight = free < 0

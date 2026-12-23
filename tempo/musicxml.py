@@ -6,6 +6,7 @@ endings and jumps, with the notes of the melody. Bars without a melody have a sl
 import re
 
 from . import __version__, leadsheet, notation
+from . import words as words_mod
 
 QUARTER = 24  # length of a quarter note in the file
 _BAD = re.compile('[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')  # not allowed in XML
@@ -106,7 +107,7 @@ def _verses(cells, words):
     sung = {}
     for cell in cells:
         for i, k in zip(cell['bars'], cell['passes']):
-            sung.setdefault(k, {})[id(cell)] = [w for _, w in words[i]]
+            sung.setdefault(k, {})[id(cell)] = leadsheet.said(words[i])
     lines = []
     for k in sorted(sung):
         if any(sung[k].values()):
@@ -216,11 +217,11 @@ def _notes(events, beat, lyrics):
 
 
 def _under(words, places):
-    """Which note each word of a bar goes under. words: [(beat, word)]; places: the beats of the notes.
-    Only the start of a line is known, so the words go to the notes near them, in order and each to its own while
-    there are enough notes."""
+    """Which note each word of a bar goes under. words: from leadsheet.sung_words(); places: the beats of the notes.
+    The words of another time may be sung a little earlier or later than the notes that are written: they go to the
+    notes near them, in order and each to its own while there are enough notes."""
     best = [(0.0, [])]  # best[j]: the words so far, with the last one under note j - 1
-    for at, _ in words:
+    for at, *_ in words:
         row = []
         for j, place in enumerate(places):
             options = [(cost + (1.5 if j + 1 == k else 0.0), under) for k, (cost, under) in enumerate(best)
@@ -234,7 +235,7 @@ def _under(words, places):
 def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=False):
     """The text of a MusicXML file.
     sheet: from leadsheet.build(); blocks: from leadsheet.plain() or compact(); info: title, artist, key and bpm as
-    the window shows them; words: from leadsheet.timed_words(); rows: numbers of the written bars that start a row;
+    the window shows them; words: from leadsheet.sung_words() or timed_words(); rows: numbers of the written bars that start a row;
     melody: write the notes, where there are any."""
     meter = sheet['meter']
     eighths = meter == 6  # 6/8, as on the page
@@ -268,6 +269,7 @@ def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=Fals
     again = any('with repeats' in mark for cell, *_ in cells for mark in cell['marks'])
     upbeat = len(cells) > 1 and sheet['bars'][cells[0][0]['show']]['beats'] < meter
     time, verses, part = None, [], None
+    inside = {}  # line of words: whether it is in the middle of a word
     for n, (cell, name, ends, run) in enumerate(cells):
         bar = sheet['bars'][cell['show']]
         last, first = n + 1 == len(cells), n == 0
@@ -275,6 +277,7 @@ def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=Fals
         if part != (id(run), cell['ending']):
             part = id(run), cell['ending']
             verses, labelled = _verses([c for c in run if c['ending'] == cell['ending']], words), set()
+            inside = {}
         m = []
         if n in rows and not first:
             m.append('<print new-system="yes"/>')
@@ -340,20 +343,25 @@ def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=Fals
             k = next((k for k in times if k in cell['passes']), None)
             if k is None:
                 continue
-            sung = words[cell['bars'][cell['passes'].index(k)]]
+            sung = [x for x in words[cell['bars'][cell['passes'].index(k)]] if x[1]]
             if starts:
                 under = [starts[j] for j in _under(sung, [events[i]['at'] / notation.BEAT for i in starts])]
             else:
-                under = [min(int(at), beats - 1) for at, _ in sung]
+                under = [min(int(x[0]), beats - 1) for x in sung]
             said = {}
-            for i, (_, word) in zip(under, sung):
-                said.setdefault(i, []).append(word)
+            for i, x in zip(under, sung):
+                said.setdefault(i, []).append(x)
             for i in sorted(said):
-                text = ' '.join(said[i])
+                text, goes_on, end = leadsheet.said(said[i]), inside.get(v), said[i][-1]
+                inside[v] = end[2] == words_mod.HYPHEN or (end[2] and text.endswith('-'))
+                if inside[v]:
+                    text = text.rstrip('-')  # the program draws it
                 if label and v not in labelled:
                     labelled.add(v)
                     text = label + '\u00a0' + text
-                lyrics[i].append('<lyric number="%d"><syllabic>single</syllabic><text>%s</text></lyric>' % (v + 1, _text(text)))
+                lyrics[i].append('<lyric number="%d"><syllabic>%s</syllabic><text>%s</text>%s</lyric>' % (
+                    v + 1, ('middle' if inside[v] else 'end') if goes_on else 'begin' if inside[v] else 'single',
+                    _text(text), '<extend/>' if end[3] and starts else ''))
         if quiet:
             m += ['<note><rest measure="yes"/><duration>%d</duration><voice>1</voice></note>' % (beats * beat)] + jumps
         else:

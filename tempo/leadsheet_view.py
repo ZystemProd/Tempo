@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QMen
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import leadsheet, musicxml, notation, staff
+from . import words as words_mod
 
 DESK, PAPER, INK, SOFT = '#2b2725', '#ffffff', '#111111', '#6a6a6a'
 NOW, HOVER, RED = '#ffe45c', '#f1efe9', '#c8174a'
@@ -68,8 +69,9 @@ class SheetView(QWidget):
         self.compact = False
         self.show_words = True
         self.show_melody = True
-        self.timed = None  # for every bar [(beat, word), ...]
-        self.words = None  # for every bar None or (beat, text)
+        self.timed = None  # the words of every bar, from leadsheet.timed_words()
+        self.sung = None   # the same as syllables under the notes, from leadsheet.sung_words()
+        self.words = None  # the ones that are shown
         self.info = {}     # title, artist, key, bpm, pitch
         self.names = leadsheet.note_names('')
         self.semis = 0
@@ -83,11 +85,12 @@ class SheetView(QWidget):
         self.where = {}   # bar -> index of its cell
         self.shapes = []  # for every cell its staff.Notes, or None
 
-    def set_sheet(self, sheet, names, semis, timed=None):
-        """timed: the words, from leadsheet.timed_words()."""
+    def set_sheet(self, sheet, names, semis, timed=None, sung=None):
+        """timed, sung: the words, from leadsheet.timed_words() and sung_words()."""
         self.sheet, self.names, self.semis = sheet, names, semis
         self.timed = timed if timed and any(timed) else None
-        self.words = leadsheet.words_in_bars(self.timed) if self.timed else None
+        self.sung = sung if self.timed else None
+        self.words = self.timed
         self.cur = self.hover = -1
         self._write()
 
@@ -137,6 +140,7 @@ class SheetView(QWidget):
         self.spell = notation.spelling(self.info.get('key'))
         self.up = leadsheet.written_up(self.sheet, self.semis) + self.semis
         self.melody = self.show_melody and any(b['notes'] for b in self.sheet['bars'])
+        self.words = self.sung if self.melody and self.sung else self.timed
         meter_at = 40 + 8.5 * abs(self.sign)
         self.meter_x = x0 + meter_at * s
         left = (meter_at + (32 if self.sheet['meter'] > 9 else 22) + 16) * s
@@ -217,8 +221,9 @@ class SheetView(QWidget):
             if self.melody and any(q and q.tight for q in map(self._notes, rects, cells)):
                 return True
             for said in self._said(cells).values() if self.words and self.show_words else ():
-                for rect, cell, (_, text) in zip(rects, cells, said):
-                    if fm.horizontalAdvance(text) > rect.right() - 5 * self.s - self._inside(rect, cell)[0]:
+                for rect, cell, words in zip(rects, cells, said):
+                    text = leadsheet.said(words)
+                    if self._sung(cell) < 0 and fm.horizontalAdvance(text) > rect.right() - 5 * self.s - self._inside(rect, cell)[0]:
                         return True
             return False
 
@@ -245,13 +250,14 @@ class SheetView(QWidget):
         return out
 
     def _said(self, cells):
-        """The words of a row for every time it is played: {time: [(beat, text) of each cell]}."""
-        return {k: [(self.words[c['bars'][c['passes'].index(k)]] or (0, '')) if k in c['passes'] else (0, '') for c in cells]
+        """The words of a row for every time it is played: {time: [the words of each cell]}."""
+        return {k: [self.words[c['bars'][c['passes'].index(k)]] if k in c['passes'] else [] for c in cells]
                 for k in sorted({k for c in cells for k in c['passes']})}
 
     def _place_words(self, row, rects, cells, y, shapes):
         """Decide which words stand under the bars of a row, and where. -> the bottom of the row
-        row['verses']: [(label, times it is for or None, top, [(cell in the row, x, [lines])])]."""
+        row['verses']: [(label, times it is for or None, top, [(cell in the row, x, [lines])],
+        [(from x, to x) of the lines behind syllables that are held])]."""
         s = self.s
         row['verses'], row['changing'] = [], False
         if not self.words or not self.show_words:
@@ -259,8 +265,9 @@ class SheetView(QWidget):
         said = self._said(cells)
         groups = []  # times that are sung with the same words share a line
         for k in said:
-            if any(t for _, t in said[k]):
-                same = next((g for g in groups if [t for _, t in said[g[0]]] == [t for _, t in said[k]]), None)
+            texts = [leadsheet.said(words) for words in said[k]]
+            if any(texts):
+                same = next((g for g in groups if [leadsheet.said(words) for words in said[g[0]]] == texts), None)
                 if same:
                     same.append(k)
                 else:
@@ -271,26 +278,61 @@ class SheetView(QWidget):
         row['changing'] = len(groups) > 4 and not self.printing  # too many verses: show the one that is sung
         heights = []
         for g in groups:
-            put = []
+            put, syllables = [], []
             for i, (rect, cell) in enumerate(zip(rects, cells)):
-                beat, text = said[g[0]][i]
+                if shapes[i]:
+                    syllables += [(i, *x) for x in said[g[0]][i]]
+                    continue
+                syllables.append(None)
+                beat, text = said[g[0]][i][0][0] if said[g[0]][i] else 0, leadsheet.said(said[g[0]][i])
                 if text:
                     first, last = self._inside(rect, cell)
                     end = rect.right() - 5 * s
                     lines = _wrap(text, fm, end - first)
                     beats = self.sheet['bars'][cell['show']]['beats']
-                    x = first
-                    if len(lines) == 1:
-                        x = shapes[i].where(beat) if shapes[i] else first + (last - first) * beat / beats
+                    x = first + (last - first) * beat / beats if len(lines) == 1 else first
                     put.append((i, max(first, min(x, end - fm.horizontalAdvance(lines[0]))), lines))
+            more, held = self._under_notes(syllables, shapes, fm)
+            put = sorted(put + more, key=lambda x: x[:2])
             label = ('' if len(groups) < 2 else ', '.join(
                 leadsheet.time_name(after, k) if k >= leadsheet.JUMP else '%d.' % (k + 1) for k in g))
             high = max(len(p[2]) for p in put) * VERSE * s
-            row['verses'].append((label, g, y, put))
+            row['verses'].append((label, g, y, put, held))
             heights.append(high)
             if not row['changing']:
                 y += high
         return y + (max(heights) if row['changing'] else 0) + 5 * s
+
+    def _under_notes(self, syllables, shapes, fm):
+        """Put syllables under their notes. syllables: [(cell in the row, beat, text, how it goes on, held until), ...]
+        with None where a bar without notes interrupts them. -> (texts and hyphens, lines) as in _place_words()."""
+        s, put, held = self.s, [], []
+        dash, end, before = fm.horizontalAdvance('-'), -1e9, None  # the syllable before: (cell, where it ends)
+        for x in syllables + [None]:
+            i, beat, text, more, until = x or (0, 0.0, '', 0, 0.0)
+            left = 0.0
+            if x:
+                note, wide = shapes[i].where(beat), fm.horizontalAdvance(text)
+                left = max(note - 3 * s, note + staff.HEAD / 2 * s - wide / 2) if text else shapes[i].first
+                left = max(left, end + (dash + 2 * s if before else 4 * s)) if text else left
+            if before:  # a hyphen between the two
+                at = (end + left - dash) / 2 if x and text else end + s
+                put.append((before[0], at, ['-']))
+                before = None
+            if not x:
+                end = -1e9
+                continue
+            if text:
+                put.append((i, left, [text]))
+                end = left + wide
+                before = (i,) if more == words_mod.HYPHEN else None
+                if more == words_mod.JOINED:
+                    end -= 4 * s
+            if until:
+                stop = shapes[i].where(until) + (staff.HEAD * s if until < shapes[i].beats else 0)
+                if stop > (end if text else left) + 6 * s:
+                    held.append(((end + 2 * s) if text else left, stop))
+        return put, held
 
     def _inside(self, rect, cell):
         """Where the first beat of a bar starts and the last one ends."""
@@ -298,15 +340,26 @@ class SheetView(QWidget):
         opens = 16 if cell['open'] and rect.left() > self.meter_x + 60 * s else 0  # first bar: the sign is before it
         return rect.left() + (9 + opens) * s, rect.right() - (17 if cell['close'] else 3) * s
 
+    def _sung(self, cell):
+        """The bar whose melody is written in this cell, or -1 when nothing is sung there."""
+        i = leadsheet.sung_bar(self.sheet, cell) if self.melody else -1
+        return i if i >= 0 and self.sheet['bars'][i]['notes'] else -1
+
     def _notes(self, rect, cell):
         """The melody in a written bar, or None when nothing is sung there."""
-        i = leadsheet.sung_bar(self.sheet, cell) if self.melody else -1
-        bar = self.sheet['bars'][i]
-        if i < 0 or not bar['notes']:
+        i = self._sung(cell)
+        if i < 0:
             return None
+        bar = self.sheet['bars'][i]
         events = notation.written(bar['notes'], int(bar['beats']), self._eighths(), self.spell, self.sign, self.up, bar['tied'])
         first, last = self._inside(rect, cell)
-        return staff.Notes(events, int(bar['beats']), first, last - 4 * self.s, self.s)
+        texts = []
+        if self.words and self.show_words:
+            fm = QFontMetricsF(_font(13.5 * self.s))
+            wide = lambda t: fm.horizontalAdvance(t) / self.s + 6
+            for k in cell['bars']:
+                texts.append([(x[0], wide(x[1] + ('-' if x[2] == words_mod.HYPHEN else ''))) for x in self.words[k] if x[1]])
+        return staff.Notes(events, int(bar['beats']), first, last - 4 * self.s, self.s, texts)
 
     @staticmethod
     def _places(runs, per_row, most):
@@ -685,10 +738,12 @@ class SheetView(QWidget):
         shown = row['verses']
         if row['changing']:
             shown = [v for v in shown if playing in v[1]] if playing is not None else shown[:1]
-        for label, passes, y, put in shown:
+        for label, passes, y, put, held in shown:
             # while a repeat plays, the words of the other times step back
             off = playing is not None and playing not in passes
             p.setPen(QColor('#9a9a9a' if off else INK))
+            for x0, x1 in held:
+                p.fillRect(QRectF(x0, y + 14 * s, x1 - x0, 0.9 * s), p.pen().color())
             if label and put[0][0] == 0:
                 p.drawText(QPointF(put[0][1] - fm.horizontalAdvance(label) - 8 * s if put[0][1] - cells[0][1].left() < 12 * s
                                    else cells[0][1].left() - fm.horizontalAdvance(label), y + 13 * s), label)
@@ -819,14 +874,14 @@ def _for_paper(view):
     """The sheet as the window shows it, laid out for an A4 page."""
     v = SheetView(printing=True)
     v.compact, v.show_words, v.show_melody, v.info = view.compact, view.show_words, view.show_melody, view.info
-    v.set_sheet(view.sheet, view.names, view.semis, view.timed)
+    v.set_sheet(view.sheet, view.names, view.semis, view.timed, view.sung)
     return v
 
 
 def write_musicxml(path, view):
     """The sheet as the window shows it, for a notation program. -> True when it was saved."""
     v = _for_paper(view)
-    text = musicxml.document(v.sheet, v.blocks, v.names, v.semis, v.info, v.timed if v.show_words else None,
+    text = musicxml.document(v.sheet, v.blocks, v.names, v.semis, v.info, v.words if v.show_words else None,
                              {row['cells'][0] for row in v.rows}, v.melody)
     try:
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
@@ -1096,7 +1151,7 @@ class LeadSheetWindow(QWidget):
         if what is not self.busy:
             self.draft.set_draft(None, None, 0, 0.0)
 
-    def show_sheet(self, sheet, auto_meter, mine, names, semis, timed=None, can_split=False):
+    def show_sheet(self, sheet, auto_meter, mine, names, semis, timed=None, can_split=False, sung=None):
         self.can_split = can_split
         keep = self.scroll.verticalScrollBar().value()
         self._show(self.scroll)
@@ -1107,7 +1162,7 @@ class LeadSheetWindow(QWidget):
             for n in values:
                 box.addItem(str(n), n)
             box.setCurrentIndex(max(0, box.findData(chosen or 0)))
-        self.view.set_sheet(sheet, names, semis, timed)
+        self.view.set_sheet(sheet, names, semis, timed, sung)
         self._place_text(-1)
         self.words.setVisible(self.view.words is not None)  # only songs with timed lyrics
         self.melody.setVisible(any(b['notes'] for b in sheet['bars']))

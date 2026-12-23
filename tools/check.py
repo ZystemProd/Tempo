@@ -36,7 +36,7 @@ _sd.query_devices = lambda kind=None: {'default_samplerate': 44100.0}
 _sd.OutputStream = _Stream
 sys.modules['sounddevice'] = _sd
 
-from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress  # noqa: E402
+from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress, words  # noqa: E402
 
 subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'check_library.py')], timeout=300, check=True)
 
@@ -91,6 +91,16 @@ for meter, eighths in ((3, False), (4, False), (6, True), (7, False)):
             assert sum(e['ticks'] for e in events) == 12 * meter, (meter, start, ticks)
             assert sum(e['ticks'] for e in events if e['midi']) == min(ticks, 12 * meter - start)
 
+for text, parts in (("There's a little table, it's lonely", "There's a lit- tle ta- ble, it's lone- ly"),
+                    ('Playing la-la on Saturday', 'Play- ing la-+ la on Sa- tur- day')):
+    assert ' '.join(t + ('', '-', '+')[more] for t, more in words.syllables(text, 'en')) == parts, parts
+# two lines on eight notes: one syllable each, a note too many, and a syllable without a note
+row = [(k, k + 0.9, 0.9) for k in range(8)]
+laid = words.align([(0.1, 'you and Sunday'), (4.0, 'to me')], row[:3] + [(3, 3.9, 0.9)] + [(4, 4.9, 0.9), (5, 5.9, 0.1), (6, 6.9, 0.9)], 9.0)
+assert [x['note'] for x in laid] == [0, 1, 2, 3, 4, 6], [x['note'] for x in laid]
+laid = words.align([(0.0, 'you and me')], row[:2], 9.0)
+assert [x['note'] for x in laid].count(None) == 1
+
 draft = progress.read_draft(out + '.progress')
 assert draft and draft[1]['heard'] > 40, 'no lead sheet to show during the analysis'
 
@@ -130,6 +140,16 @@ for compact in (False, True):
     assert set(sheet.view.where) == set(range(len(w.sheet['bars']))), 'bars are missing from the sheet'
 pdf = os.path.join(WORK, 'check.pdf')
 assert leadsheet_view.write_pdf(pdf, sheet.view) and os.path.getsize(pdf) > 1000
+# timed lyrics: every syllable under its note, on the page and in the file
+w._show_lyrics([(8.05, 'Ma-ny ti-ny words to sing now'), (12.05, 'And an-o-ther line for you now')], True, None)
+w.ly_song = sid
+w._refresh_sheet()
+settle()
+laid = [[(b, t) for b, t, *_ in x] for x in sheet.view.sung]
+assert laid[4] == [(0, 'Ma-'), (1, 'ny'), (2, 'ti-'), (3, 'ny')] and laid[6][0] == (0, 'And'), laid[4:8]
+sheet.compact.setChecked(False)
+settle()
+assert {'Ma-', 'words', 'sing'} <= {t for row in sheet.view.rows for v in row['verses'] for _, _, (t, *_) in v[3]}
 for compact in (False, True):
     sheet.compact.setChecked(compact)
     xml_file = os.path.join(WORK, 'check.musicxml')
@@ -137,6 +157,7 @@ for compact in (False, True):
     score = xml.dom.minidom.parse(xml_file)
     assert len(score.getElementsByTagName('measure')) == len(sheet.view.cells), 'bars are missing from the MusicXML file'
     assert score.getElementsByTagName('harmony'), 'no chords in the MusicXML file'
+    assert [x.firstChild.data for x in score.getElementsByTagName('syllabic')][:4] == ['begin', 'end'] * 2
     assert score.getElementsByTagName('note').length > score.getElementsByTagName('notehead').length, 'no notes in the MusicXML file'
 assert any(sheet.view.shapes) and not sheet.melody.isHidden(), 'no notes on the page'
 assert not sheet.split.isHidden(), 'no way to the instruments'

@@ -2124,7 +2124,7 @@ class MainWindow(QMainWindow):
         lines = self._timed_lyrics()
         timed = leadsheet.timed_words(lines, 0.0, self.sheet['bars']) if lines else None
         w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed,
-                     can_split=not stems)
+                     can_split=not stems, sung=leadsheet.sung_words(lines, self.sheet) if lines else None)
         w.view.set_pos(self.player.position())
 
     def _timed_lyrics(self):
