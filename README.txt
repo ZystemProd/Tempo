@@ -89,8 +89,12 @@ Player (double-click a song)
     after you have split the song into instruments. You choose whether to keep
     your corrections. If you start over they are put aside, and "Redo..." can
     bring them back.
-    It looks like a printed lead sheet. The slashes are the beats: Tempo finds
-    the chords but not the melody. Songs with timed lyrics have the words under
+    It looks like a printed lead sheet. Once a song is split into instruments,
+    Tempo also writes out the sung melody. Expect some wrong notes: about
+    8 of 10 were right in the song it was tested on. Right-click a bar and
+    choose "Change melody..." to correct it; "Melody" turns the notes off. Low
+    voices are written an octave higher than they sound. Bars where nobody
+    sings, and songs that are not split, have a slash on every beat. Songs with timed lyrics have the words under
     the bars ("Lyrics" turns them off). Only the start of each line is known, so
     a word can end up in the bar beside its own. "Export" saves the sheet as a
     PDF on A4 pages, to print it or give it to a student, or as MusicXML.

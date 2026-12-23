@@ -5,8 +5,10 @@
 * build() turns that, the section markers and the user's own changes into bars, sections and rows.
 
 The user's changes are stored per song: {'meter': beats per bar, 'shift': beats, 'per_row': bars,
-'bar_lines': [seconds where a new bar starts], 'chords': [[bar start in seconds, 'G A/C#'], ...]}.
-Chords are always stored in the key of the recording and shown in the key that is playing.
+'bar_lines': [seconds where a new bar starts], 'chords': [[bar start in seconds, 'G A/C#'], ...],
+'melody': [[bar start in seconds, the notes of that bar as in build()], ...]}.
+The melody comes from melody.py, when the song is split into instruments: 'melody' in the result of the analysis.
+Chords and melody are always stored in the key of the recording and shown in the key that is playing.
 """
 import bisect
 import json
@@ -17,6 +19,7 @@ import numpy as np
 from . import beats as beats_mod
 from . import chords as chords_mod
 from . import naming
+from . import notation
 from . import parts as parts_mod
 from . import progress
 from . import sections as sections_mod
@@ -375,7 +378,7 @@ def stored(song):
 
 
 # What the user corrected in the song itself; the rest ('per_row') is how they like to read it.
-CORRECTIONS = ('chords', 'bar_lines', 'shift', 'meter')
+CORRECTIONS = ('chords', 'melody', 'bar_lines', 'shift', 'meter')
 
 
 def corrections(song):
@@ -400,9 +403,10 @@ def swap_corrections(song, new):
 
 def describe(found):
     """The result of corrections() in words: 'chords in 3 bars, your sections'."""
-    n = len(found.get('chords') or ())
+    n, m = len(found.get('chords') or ()), len(found.get('melody') or ())
     return ', '.join(text for text, there in (
         ('chords in %d bar%s' % (n, '' if n == 1 else 's'), n),
+        ('the melody in %d bar%s' % (m, '' if m == 1 else 's'), m),
         ('your sections', found.get('sections')),
         ('moved bar lines', found.get('bar_lines') or found.get('shift')),
         ('beats per bar', found.get('meter'))) if there)
@@ -473,7 +477,9 @@ def bars_per_row(lengths):
 
 def build(sheet, sections, source, mine, duration):
     """-> {'meter', 'per_row', 'bars': [...], 'sections': [...]}.
-    A bar: {'t', 'end', 'beats', 'chords': [(beat, label), ...], 'edited'}; a section: {'name', 'a', 'b',
+    A bar: {'t', 'end', 'beats', 'chords': [(beat, label), ...], 'edited', 'at': its first beat in the sheet, 'notes':
+    the melody as [[tick, ticks, midi, whether it goes on in the next bar], ...], 'tied': whether the first note goes on
+    from the bar before, 'sung_edited'}; a section: {'name', 'a', 'b',
     'marker'} with its bars a..b-1 and the index of the marker it comes from (None: before the first)."""
     beats = np.array(sheet['beats'])
     meter = mine.get('meter') if mine.get('meter') in METERS else sheet['meter']
@@ -498,7 +504,8 @@ def build(sheet, sections, source, mine, duration):
             c = label((edges[x] + edges[x + 1]) / 2)
             if not inside or inside[-1][1] != c:
                 inside.append((x - i, c))
-        bars.append({'t': t, 'end': end, 'beats': j - i, 'chords': inside, 'edited': False})
+        bars.append({'t': t, 'end': end, 'beats': j - i, 'chords': inside, 'edited': False, 'at': i,
+                     'notes': [], 'tied': False, 'sung_edited': False})
     # an upbeat before the first full bar only counts when there is harmony in it
     if len(bars) > 1 and bars[0]['beats'] < meter and all(c == 'N' for _, c in bars[0]['chords']):
         bars.pop(0)
@@ -513,6 +520,7 @@ def build(sheet, sections, source, mine, duration):
             b['edited'] = True
         else:
             lost += 1
+    lost += _add_melody(bars, sheet.get('melody') or (), mine.get('melody') or ())
     out = {'meter': meter, 'bars': bars, 'sections': [], 'lost': lost}
     n = len(bars)
     if n:
@@ -542,6 +550,50 @@ def build(sheet, sections, source, mine, duration):
     out['per_row'] = mine.get('per_row') or auto
     out['auto_per_row'] = auto
     return out
+
+
+def _add_melody(bars, melody, mine):
+    """Put the melody in the bars, and then the user's own bars. -> how many of those fit nowhere."""
+    k = 0
+    for bar in bars:
+        a, b = bar['at'] * notation.BEAT, (bar['at'] + bar['beats']) * notation.BEAT
+        while k < len(melody) and melody[k][0] + melody[k][1] <= a:
+            k += 1
+        for tick, ticks, midi in melody[k:]:
+            if tick >= b:
+                break
+            start, end = max(tick, a), min(tick + ticks, b)
+            if end > start:
+                bar['notes'].append([start - a, end - start, midi, tick + ticks > b])
+    lost = 0
+    for t, notes in mine:
+        bar = min(bars, key=lambda b: abs(b['t'] - t), default=None)
+        if bar and abs(bar['t'] - t) < 0.3 * (bar['end'] - bar['t']):
+            bar['notes'], bar['sung_edited'] = [list(n) for n in notes if n[0] < bar['beats'] * notation.BEAT], True
+        else:
+            lost += 1
+    for bar, after in zip(bars, bars[1:] + [None]):  # a tie needs the same note on both sides
+        if bar['notes']:
+            tick, ticks, midi, on = bar['notes'][-1]
+            on = bool(on and tick + ticks >= bar['beats'] * notation.BEAT and after and after['notes']
+                      and after['notes'][0][0] == 0 and after['notes'][0][2] == midi)
+            bar['notes'][-1][3] = on
+            if on:
+                after['tied'] = True
+    return lost
+
+
+def written_up(sheet, semis):
+    """How many semitones higher the melody is written than it sounds, for a sheet that is transposed by `semis`."""
+    return notation.octaves([(n[1], n[2]) for b in sheet['bars'] for n in b['notes']], semis)
+
+
+def sung_bar(sheet, cell):
+    """The bar whose melody is written in a cell of plain() or compact(): the first time it is played, unless the user
+    corrected another one."""
+    bars = sheet['bars']
+    here = [i for i in cell['bars'] if bars[i]['beats'] == bars[cell['show']]['beats']]
+    return next((i for i in here if bars[i]['sung_edited']), next((i for i in here if bars[i]['notes']), cell['show']))
 
 
 def timed_words(lines, offset, bars):

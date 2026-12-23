@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
 from . import __version__, addons, analysis, audio, devices, leadsheet, lyrics, progress, updater
 from . import sections as sections_mod
 from .leadsheet_view import LeadSheetWindow
+from .melody_editor import MelodyEditor
 from .sync import SyncFolder, resolve_root
 from .library import Library
 from .player import Player, render_offline
@@ -922,14 +923,14 @@ class Analyzer:
         self.cv = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
 
-    def add(self, sid, path, urgent=False, sections=False, sheet=False, stems=''):
+    def add(self, sid, path, urgent=False, sections=False, sheet=False, stems='', song=None):
         with self.cv:
             sections = 'sheet' if sheet else sections
             key = (sid, sections)
             if key in self.pending and not urgent:
                 return
             self.seq += 1
-            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections, stems))
+            heapq.heappush(self.q, (0 if urgent else 1, self.seq, sid, path, sections, stems, song))
             self.pending.add(key)
             self.cv.notify()
 
@@ -954,7 +955,7 @@ class Analyzer:
             with self.cv:
                 while not self.q:
                     self.cv.wait()
-                _, _, sid, path, sections, stems = heapq.heappop(self.q)
+                _, _, sid, path, sections, stems, song = heapq.heappop(self.q)
                 if (sid, sections) not in self.pending:
                     continue
                 self.pending.discard((sid, sections))
@@ -963,7 +964,8 @@ class Analyzer:
                 args = ['--analyze', path, out] + (['sections'] if sections else [])
                 env = None
                 if sections == 'sheet':  # see analysis.analyze
-                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems, TEMPO_PROGRESS=out + '.progress')
+                    env = dict(os.environ, TEMPO_LEADSHEET='1', TEMPO_STEMS=stems, TEMPO_PROGRESS=out + '.progress',
+                               TEMPO_SONG=json.dumps(song or {}))
                     self.now = (sid, out + '.progress', time.monotonic(), bool(stems))
                 flags = 0x00004000 | 0x08000000 if sys.platform == 'win32' else 0  # below normal, no window
                 subprocess.run(self._command(args), timeout=1200 if env else 600, creationflags=flags, env=env,
@@ -2054,7 +2056,9 @@ class MainWindow(QMainWindow):
             w = self.sheet_win = LeadSheetWindow(self)
             w.compact.setChecked(self.settings.value('sheet_compact', 'false') in (True, 'true'))
             w.words.setChecked(self.settings.value('sheet_words', 'true') in (True, 'true'))
+            w.melody.setChecked(self.settings.value('sheet_melody', 'true') in (True, 'true'))
             w.play_btn.clicked.connect(self.toggle)
+            w.split_wanted.connect(self._sheet_split)
             w.setting.connect(self._sheet_setting)
             w.redo.clicked.connect(self._sheet_redo_ask)
             w.view.bar_clicked.connect(self._sheet_play)
@@ -2088,25 +2092,35 @@ class MainWindow(QMainWindow):
             return
         a = self._analysis_of(s) or {}
         data = a.get('sheet') or {}
-        if data.get('version') != leadsheet.VERSION or s['id'] in self._sheet_redo:
+        stems = self._stem_dir(s['id']) if stem_names(s) else ''
+        old = data.get('version') != leadsheet.VERSION
+        split = 'melody' not in data and stems and audio.find_stem(stems, 'vocals')  # since the last time: hear the melody
+        if old or s['id'] in self._sheet_redo or (split and not self._sheet_error.get(s['id'])):
             if self._sheet_error.get(s['id']):
                 w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
                 return
             self._show_sheet_progress(True)
             if s['id'] not in self._sheet_busy:
                 self._sheet_busy.add(s['id'])
-                self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True,
-                                  stems=self._stem_dir(s['id']) if stem_names(s) else '')
+                self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True, stems=stems,
+                                  song={'key': s['key'] or '', 'lyrics': self._timed_lyrics()})
             return
         mine = leadsheet.stored(s)
         self.sheet = leadsheet.build(data, self._sections(), self.wave.sec_source, mine, self.player.duration)
         if not self.sheet['bars']:
             w.show_message('No bars found in this song.')
             return
-        timed = (leadsheet.timed_words(self.ly_lines, self.ly_offset, self.sheet['bars'])
-                 if self.ly_song == s['id'] and self.ly_synced else None)
-        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed)
+        lines = self._timed_lyrics()
+        timed = leadsheet.timed_words(lines, 0.0, self.sheet['bars']) if lines else None
+        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed,
+                     can_split=not stems)
         w.view.set_pos(self.player.position())
+
+    def _timed_lyrics(self):
+        """[(seconds, line), ...] of the open song; empty when its lyrics are not timed."""
+        if self.ly_song != self.song['id'] or not self.ly_synced:
+            return []
+        return [(t + self.ly_offset, text) for t, text in self.ly_lines if t is not None]
 
     def _show_sheet_progress(self, fresh=False):
         """The progress bar, the time left and the unfinished lead sheet of the open song.
@@ -2174,6 +2188,9 @@ class MainWindow(QMainWindow):
             return
         if name == 'words':
             self.settings.setValue('sheet_words', 'true' if value else 'false')
+            return
+        if name == 'show_melody':
+            self.settings.setValue('sheet_melody', 'true' if value else 'false')
             return
         if not self.song or not self.sheet:
             return
@@ -2317,6 +2334,33 @@ class MainWindow(QMainWindow):
             keep += [[round(b['t'], 2), text] for b in times]
         self._save_sheet(chords=sorted(keep))
 
+    def _sheet_split(self):
+        """The melody comes from the separated vocals: show where a song is split."""
+        self._show_instruments()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.status('Split the song here. The lead sheet then gets the sung melody.')
+
+    def _sheet_edit_melody(self, i):
+        """Correct the notes of bar i, or write some where Tempo heard nothing."""
+        view, bars = self.sheet_win.view, self.sheet['bars']
+        same = [k for k in self._sheet_same_bars(i) if k != i and bars[k]['beats'] == bars[i]['beats']]
+        d = MelodyEditor(self.sheet_win, i + 1, bars[i], self.sheet['meter'] == 6, view.info.get('key'), view.sign, view.up,
+                         len(same), self.sheet['sections'][self._sheet_section(i)]['name'], lambda: self._sheet_play(i))
+        if d.exec() and (d.view.undo or d.every.isChecked()):
+            self._sheet_set_melody([i] + (same if d.every.isChecked() else []), d.notes())
+
+    def _sheet_set_melody(self, bars, notes):
+        """Store the melody for these bars; None goes back to the recognised one."""
+        times = [self.sheet['bars'][k] for k in bars]
+        keep = [c for c in leadsheet.stored(self.song).get('melody') or []
+                if not any(abs(c[0] - b['t']) < 0.3 * (b['end'] - b['t']) for b in times)]
+        if notes is not None:
+            keep += [[round(b['t'], 2), notes] for b in times]
+        self._save_sheet(melody=sorted(keep))
+
     def _sheet_save_sections(self, change):
         """Save the sections as the sheet shows them, after change(items) edited the list."""
         items = [{'t': 0.0 if s['a'] == 0 else self.sheet['bars'][s['a']]['t'], 'name': s['name']}
@@ -2346,6 +2390,11 @@ class MainWindow(QMainWindow):
         m.addAction('Change chords…', lambda: self._sheet_edit(i))
         if any(bars[n]['edited'] for n in here):
             m.addAction('Use the recognised chords', lambda: self._sheet_set_chords(here, None))
+        cell = self.sheet_win.view.cells[self.sheet_win.view.where[i]][1]
+        sung = leadsheet.sung_bar(self.sheet, cell)  # compact: the bar whose notes are written there
+        m.addAction('Change melody…' if bars[sung]['notes'] else 'Write a melody…', lambda: self._sheet_edit_melody(sung))
+        if any(bars[n]['sung_edited'] for n in here):
+            m.addAction('Use the recognised melody', lambda: self._sheet_set_melody(here, None))
         m.addSeparator()
         if s['name']:
             def rename(every):
@@ -2443,7 +2492,7 @@ class MainWindow(QMainWindow):
         if 'segments' not in res and old.get('segments'):
             res = dict(res, segments=old['segments'])
         failed = res.pop('sheet_error', None)
-        redo = None
+        redo, made = None, 'sheet' in res
         if 'sheet' in res or failed:
             self._sheet_busy.discard(sid)
             self._sheet_error[sid] = failed
@@ -2456,7 +2505,7 @@ class MainWindow(QMainWindow):
         fields = {'analysis': json.dumps(res)}
         if redo and not redo[0] and not failed:
             fields.update(leadsheet.swap_corrections(s, {}))
-        elif redo and not failed:
+        elif made and not failed and (old.get('sheet') or {}).get('bar1') is not None:
             mine = leadsheet.stored(s)
             if mine.get('shift'):
                 mine['shift'] = leadsheet.same_shift(old.get('sheet') or {}, res['sheet'], mine)

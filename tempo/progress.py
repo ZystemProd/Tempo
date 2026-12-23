@@ -20,6 +20,7 @@ STEPS = {
     'chords': (29, 'Listening more closely to the chords…'),
     'bars': (5, 'Finding the bar lines…'),
     'sections': (1, 'Finding the sections…'),
+    'melody': (6, 'Writing out the melody…'),
 }
 
 _lock = threading.Lock()
