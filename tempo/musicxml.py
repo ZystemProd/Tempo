@@ -1,11 +1,11 @@
 """The lead sheet as a MusicXML file, for MuseScore, Sibelius, Dorico and Finale.
 
-document() writes the bars of leadsheet.plain() or leadsheet.compact(): chords, section names, words, repeats,
+document() writes the bars of repeat_signs.plain() or repeat_signs.compact(): chords, section names, words, repeats,
 endings and jumps, with the notes of the melody. Bars without a melody have a slash on every beat.
 """
 import re
 
-from . import __version__, leadsheet, notation
+from . import __version__, chord_names, notation, repeat_signs, singing
 from . import words as words_mod
 
 QUARTER = 24  # length of a quarter note in the file
@@ -49,7 +49,7 @@ def _kind(quality):
             m = _DEGREE.match(rest)
             if not m:
                 break
-            word, sign, value = m.group(1), leadsheet._acc(m.group(2)), int(m.group(3))
+            word, sign, value = m.group(1), chord_names._acc(m.group(2)), int(m.group(3))
             if word in ('no', 'omit'):
                 degrees.append((value, 0, 'subtract'))
             elif value == 5 and sign:
@@ -63,14 +63,14 @@ def _kind(quality):
 
 
 def _pitch(tag, letter, sign):
-    alter = leadsheet._acc(sign)
+    alter = chord_names._acc(sign)
     return '<%s><%s-step>%s</%s-step>%s</%s>' % (
         tag, tag, 'B' if letter == 'H' else letter, tag, '<%s-alter>%d</%s-alter>' % (tag, alter, tag) if alter else '', tag)
 
 
 def _harmony(name, offset):
-    """A chord as leadsheet.display() writes it, `offset` after the start of the bar."""
-    m = leadsheet._CHORD.match(name)
+    """A chord as chord_names.display() writes it, `offset` after the start of the bar."""
+    m = chord_names._CHORD.match(name)
     if m:
         kind, degrees = _kind(m.group(3))
         body = _pitch('root', m.group(1).upper(), m.group(2))
@@ -107,7 +107,7 @@ def _verses(cells, words):
     sung = {}
     for cell in cells:
         for i, k in zip(cell['bars'], cell['passes']):
-            sung.setdefault(k, {})[id(cell)] = leadsheet.said(words[i])
+            sung.setdefault(k, {})[id(cell)] = singing.said(words[i])
     lines = []
     for k in sorted(sung):
         if any(sung[k].values()):
@@ -117,11 +117,11 @@ def _verses(cells, words):
             else:
                 lines.append([k])
     after = next((c for c in cells if c['jump']), None)
-    name = lambda k: leadsheet.time_name(after, k) if k >= leadsheet.JUMP else '%d.' % (k + 1)
+    name = lambda k: repeat_signs.time_name(after, k) if k >= repeat_signs.JUMP else '%d.' % (k + 1)
     times = sorted({k for cell in cells for k in cell['passes']})
-    first = [k for k in times if k < leadsheet.JUMP]
+    first = [k for k in times if k < repeat_signs.JUMP]
     # when the repeats are played again after the jump, '1.' is clear enough for both times
-    same = dict(zip([k for k in times if k >= leadsheet.JUMP], first)) if len(times) == 2 * len(first) else {}
+    same = dict(zip([k for k in times if k >= repeat_signs.JUMP], first)) if len(times) == 2 * len(first) else {}
     return [(' '.join(name(k) for k in x if same.get(k) not in x) if len(lines) > 1 else '', x)
             for x in lines]
 
@@ -139,8 +139,8 @@ def _slashes(beats, beat, fifths, lyrics):
 
 def _melody(sheet, cells, key, semis):
     """The notes of every written bar, from notation.written(), or None where nobody sings."""
-    up, spell, fifths = leadsheet.written_up(sheet, semis) + semis, notation.spelling(key), leadsheet.key_signature(key)
-    at = [leadsheet.sung_bar(sheet, cell) for cell in cells]
+    up, spell, fifths = singing.written_up(sheet, semis) + semis, notation.spelling(key), chord_names.key_signature(key)
+    at = [singing.sung_bar(sheet, cell) for cell in cells]
     out = []
     for n, i in enumerate(at):
         bar = sheet['bars'][i]
@@ -217,7 +217,7 @@ def _notes(events, beat, lyrics):
 
 
 def _under(words, places):
-    """Which note each word of a bar goes under. words: from leadsheet.sung_words(); places: the beats of the notes.
+    """Which note each word of a bar goes under. words: from singing.sung_words(); places: the beats of the notes.
     The words of another time may be sung a little earlier or later than the notes that are written: they go to the
     notes near them, in order and each to its own while there are enough notes."""
     best = [(0.0, [])]  # best[j]: the words so far, with the last one under note j - 1
@@ -234,13 +234,13 @@ def _under(words, places):
 
 def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=False):
     """The text of a MusicXML file.
-    sheet: from leadsheet.build(); blocks: from leadsheet.plain() or compact(); info: title, artist, key and bpm as
-    the window shows them; words: from leadsheet.sung_words() or timed_words(); rows: numbers of the written bars that start a row;
+    sheet: from leadsheet.build(); blocks: from repeat_signs.plain() or compact(); info: title, artist, key and bpm as
+    the window shows them; words: from singing.sung_words() or timed_words(); rows: numbers of the written bars that start a row;
     melody: write the notes, where there are any."""
     meter = sheet['meter']
     eighths = meter == 6  # 6/8, as on the page
     beat = QUARTER // 2 if eighths else QUARTER
-    fifths = leadsheet.key_signature(info.get('key'))
+    fifths = chord_names.key_signature(info.get('key'))
     minor = ' min' in (info.get('key') or '').lower()
     words = words or [[] for _ in sheet['bars']]
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
@@ -319,11 +319,11 @@ def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=Fals
                 m += [_direction('<%s/>' % sign), '<sound %s="%s"/>' % (sign, sign)]
         if cell['times'] > 2 and cell['open' if cell['group'] in ended else 'close']:
             m.append(_direction(_words('×%d' % cell['times'])))
-        note = '  '.join(leadsheet.note_texts(sheet, cell, names, semis))
+        note = '  '.join(repeat_signs.note_texts(sheet, cell, names, semis))
         if note:
             m.append(_direction(_words(note, 'font-style="italic" font-size="8"'), 'below'))
         for at, (_, label) in zip(_chord_times(bar['chords'], beats), bar['chords']):
-            m.append(_harmony(leadsheet.display(label, names, semis), round(at * beat)))
+            m.append(_harmony(chord_names.display(label, names, semis), round(at * beat)))
         # what is written above the end of the bar: from the middle, because text after the last note runs off the page
         jumps = []
         for mark in cell['marks']:
@@ -352,7 +352,7 @@ def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=Fals
             for i, x in zip(under, sung):
                 said.setdefault(i, []).append(x)
             for i in sorted(said):
-                text, goes_on, end = leadsheet.said(said[i]), inside.get(v), said[i][-1]
+                text, goes_on, end = singing.said(said[i]), inside.get(v), said[i][-1]
                 inside[v] = end[2] == words_mod.HYPHEN or (end[2] and text.endswith('-'))
                 if inside[v]:
                     text = text.rstrip('-')  # the program draws it

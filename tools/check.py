@@ -17,7 +17,8 @@ from PySide6.QtWidgets import QApplication, QRadioButton  # noqa: E402
 
 import sandbox  # noqa: E402
 
-from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress, words  # noqa: E402
+from tempo import (app as tapp, audio, chord_names, leadsheet, leadsheet_view, melody, notation, progress,  # noqa: E402
+                   repeat_signs, sheet_changes, words)
 from tempo.melody_editor import MelodyEditor  # noqa: E402
 
 sandbox.separate(tapp, os.path.join(WORK, 'library'))
@@ -172,7 +173,7 @@ def redo(choice, result):
         w._on_analyzed(sid, *result)
         settle()
     assert w.sheet and w.sheet['bars'], 'no lead sheet after making it again'
-    return leadsheet.corrections(w.lib.get(sid))
+    return sheet_changes.corrections(w.lib.get(sid))
 
 
 again = lambda: (json.loads(json.dumps(found)), '')
@@ -195,8 +196,8 @@ w._sheet_edit_melody(6)
 notes = [b['notes'] for b in w.sheet['bars']]
 assert [i for i, (a, b) in enumerate(zip(plain, notes)) if a != b] == [6] and w.sheet['bars'][6]['sung_edited']
 assert notes[6][1][2] == plain[6][1][2] + 1 and notes[6][1][1] == 6
-assert 'the melody in 1 bar' in leadsheet.describe(leadsheet.corrections(w.song))
-mine = leadsheet.corrections(w.song)
+assert 'the melody in 1 bar' in sheet_changes.describe(sheet_changes.corrections(w.song))
+mine = sheet_changes.corrections(w.song)
 assert set(mine) == {'chords', 'melody', 'shift', 'sections'}
 assert redo('Keep my corrections', again()) == mine and not shown
 assert redo('Start over without my corrections', (None, 'no file')) == mine and 'no file' in shown.pop()
@@ -215,7 +216,7 @@ for b in both:
 for mine_too, marked in (({}, [5, 6]), ({'chords': [[b['t'], 'G']]}, [5])):  # a corrected bar has no mark
     tried = leadsheet.build(doubt['sheet'], [], '', mine_too, 48.0)
     assert [i for i, x in enumerate(tried['bars']) if x['unsure']] == marked
-assert [i for run in leadsheet.plain(tried)[0]['runs'] for i, c in enumerate(run) if leadsheet.unsure(tried, c)] == [5]
+assert [i for run in repeat_signs.plain(tried)[0]['runs'] for i, c in enumerate(run) if repeat_signs.unsure(tried, c)] == [5]
 moved = json.loads(json.dumps(found))  # an analysis that hears the bar lines a beat later
 moved['sheet']['bar1'] = moved['sheet']['beats'][moved['sheet']['beats'].index(moved['sheet']['bar1']) + 1]
 lines = [b['t'] for b in w.sheet['bars']]
@@ -224,7 +225,7 @@ assert [b['t'] for b in w.sheet['bars']] == lines, "the user's bar lines moved"
 assert sum(b['edited'] for b in w.sheet['bars']) == 2 and not shown
 print('redo: corrections kept, put aside and brought back')
 sheet.show_progress(0.5, 'Listening…', progress.time_text(30))
-sheet.show_draft(leadsheet.build(draft[1], [], 'audio', {}, 48.0), heard=draft[1]['heard'], names=leadsheet.note_names(''))
+sheet.show_draft(leadsheet.build(draft[1], [], 'audio', {}, 48.0), heard=draft[1]['heard'], names=chord_names.note_names(''))
 settle()
 assert not sheet.grab().isNull() and sheet.draft.known, 'the unfinished lead sheet is empty'
 sheet.close()
