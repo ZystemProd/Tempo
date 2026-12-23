@@ -2099,9 +2099,9 @@ class MainWindow(QMainWindow):
         if not self.sheet['bars']:
             w.show_message('No bars found in this song.')
             return
-        words = (leadsheet.words_in_bars(self.ly_lines, self.ly_offset, self.sheet['bars'])
+        timed = (leadsheet.timed_words(self.ly_lines, self.ly_offset, self.sheet['bars'])
                  if self.ly_song == s['id'] and self.ly_synced else None)
-        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, words)
+        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed)
         w.view.set_pos(self.player.position())
 
     def _show_sheet_progress(self, fresh=False):

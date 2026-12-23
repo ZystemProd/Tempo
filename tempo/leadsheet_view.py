@@ -5,10 +5,10 @@ import re
 from PySide6.QtCore import QMarginsF, QPointF, QRectF, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QFontMetricsF, QKeySequence, QPageSize,
                            QPainter, QPdfWriter, QPen, QShortcut)
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QMenu, QMessageBox, QProgressBar, QPushButton,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
-from . import leadsheet
+from . import leadsheet, musicxml
 
 DESK, PAPER, INK, SOFT = '#2b2725', '#ffffff', '#111111', '#6a6a6a'
 NOW, HOVER, RED = '#ffe45c', '#f1efe9', '#c8174a'
@@ -67,6 +67,7 @@ class SheetView(QWidget):
         self.sheet = None
         self.compact = False
         self.show_words = True
+        self.timed = None  # for every bar [(beat, word), ...]
         self.words = None  # for every bar None or (beat, text)
         self.info = {}     # title, artist, key, bpm, pitch
         self.names = leadsheet.note_names('')
@@ -80,9 +81,11 @@ class SheetView(QWidget):
         self.heads = []   # (QRectF, block)
         self.where = {}   # bar -> index of its cell
 
-    def set_sheet(self, sheet, names, semis, words=None):
+    def set_sheet(self, sheet, names, semis, timed=None):
+        """timed: the words, from leadsheet.timed_words()."""
         self.sheet, self.names, self.semis = sheet, names, semis
-        self.words = words if words and any(words) else None
+        self.timed = timed if timed and any(timed) else None
+        self.words = leadsheet.words_in_bars(self.timed) if self.timed else None
         self.cur = self.hover = -1
         self._write()
 
@@ -776,11 +779,30 @@ def _wrap(text, fm, room):
     return lines
 
 
-def write_pdf(path, view):
-    """The sheet as the window shows it, on A4 pages. -> True when it was saved."""
+def _for_paper(view):
+    """The sheet as the window shows it, laid out for an A4 page."""
     v = SheetView(printing=True)
     v.compact, v.show_words, v.info = view.compact, view.show_words, view.info
-    v.set_sheet(view.sheet, view.names, view.semis, view.words)
+    v.set_sheet(view.sheet, view.names, view.semis, view.timed)
+    return v
+
+
+def write_musicxml(path, view):
+    """The sheet as the window shows it, for a notation program. -> True when it was saved."""
+    v = _for_paper(view)
+    text = musicxml.document(v.sheet, v.blocks, v.names, v.semis, v.info, v.timed if v.show_words else None,
+                             {row['cells'][0] for row in v.rows})
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+    except OSError:
+        return False
+    return True
+
+
+def write_pdf(path, view):
+    """The sheet as the window shows it, on A4 pages. -> True when it was saved."""
+    v = _for_paper(view)
     high = WIDTH * A4
     out = QPdfWriter(path)
     out.setPageSize(QPageSize(QPageSize.A4))
@@ -884,9 +906,13 @@ class LeadSheetWindow(QWidget):
             for w in ws:
                 t.addWidget(w)
         t.addSpacing(4)
-        self.pdf = QPushButton('PDF…', clicked=self.save_pdf)
-        self.pdf.setToolTip('Save the lead sheet as a PDF and open it, to print it or give it to a student')
-        t.addWidget(self.pdf)
+        self.export = QPushButton('Export')
+        self.export.setToolTip('Save the lead sheet as a PDF, or as MusicXML to change it in MuseScore, Sibelius, Dorico or Finale')
+        m = QMenu(self.export)
+        m.addAction('PDF, to print or give to a student…', self.save_pdf)
+        m.addAction('MusicXML, for MuseScore and other notation programs…', self.save_musicxml)
+        self.export.setMenu(m)
+        t.addWidget(self.export)
         top.addWidget(self.tools)
         v.addLayout(top)
         self.message = QLabel('', objectName='soft')
@@ -947,20 +973,34 @@ class LeadSheetWindow(QWidget):
         n = len(self.view.sheet['bars']) if self.view.sheet else 0
         self.place.setText('Bar %d of %d' % (i + 1, n) if i >= 0 else '%d bars' % n if n else '')
 
-    def save_pdf(self):
+    def _ask_path(self, ending, kind):
+        """Where to save the sheet, or None."""
         if not self.view.sheet:
-            return
+            return None
         name = re.sub(r'[\\/:*?"<>|]+', ' ', self.view.info.get('title') or 'Lead sheet').strip()
         folder = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
-        path, _ = QFileDialog.getSaveFileName(self, 'Save lead sheet', os.path.join(folder, name + ' lead sheet.pdf'), 'PDF (*.pdf)')
+        path, _ = QFileDialog.getSaveFileName(self, 'Save lead sheet', os.path.join(folder, name + ' lead sheet' + ending),
+                                              '%s (*%s)' % (kind, ending))
+        return path if not path or path.lower().endswith(ending) else path + ending
+
+    def save_pdf(self):
+        path = self._ask_path('.pdf', 'PDF')
         if not path:
             return
-        if not path.lower().endswith('.pdf'):
-            path += '.pdf'
         if write_pdf(path, self.view):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         else:
             QMessageBox.warning(self, 'Tempo', 'Could not save the PDF. Is the file open in another program?')
+
+    def save_musicxml(self):
+        path = self._ask_path('.musicxml', 'MusicXML')
+        if not path:
+            return
+        if not write_musicxml(path, self.view):
+            QMessageBox.warning(self, 'Tempo', 'Could not save the file. Is it open in another program?')
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):  # no program is set up to open these files
+            QMessageBox.information(self, 'Tempo', 'Saved as %s.\n\nOpen it from your notation program, for example '
+                                    'with File > Open in MuseScore.' % os.path.basename(path))
 
     def _follow(self, top, height):
         """Keep the row that is playing, and the next one, in view."""
@@ -997,7 +1037,7 @@ class LeadSheetWindow(QWidget):
         if what is not self.busy:
             self.draft.set_draft(None, None, 0, 0.0)
 
-    def show_sheet(self, sheet, auto_meter, mine, names, semis, words=None):
+    def show_sheet(self, sheet, auto_meter, mine, names, semis, timed=None):
         keep = self.scroll.verticalScrollBar().value()
         self._show(self.scroll)
         for box, values, auto, chosen in ((self.meter, leadsheet.METERS, auto_meter, mine.get('meter')),
@@ -1007,7 +1047,7 @@ class LeadSheetWindow(QWidget):
             for n in values:
                 box.addItem(str(n), n)
             box.setCurrentIndex(max(0, box.findData(chosen or 0)))
-        self.view.set_sheet(sheet, names, semis, words)
+        self.view.set_sheet(sheet, names, semis, timed)
         self._place_text(-1)
         self.words.setVisible(self.view.words is not None)  # only songs with timed lyrics
         self.scroll.verticalScrollBar().setValue(keep)

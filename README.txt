@@ -88,8 +88,13 @@ Player (double-click a song)
     It looks like a printed lead sheet. The slashes are the beats: Tempo finds
     the chords but not the melody. Songs with timed lyrics have the words under
     the bars ("Lyrics" turns them off). Only the start of each line is known, so
-    a word can end up in the bar beside its own. "PDF..." saves the sheet on A4
-    pages, to print it or give it to a student.
+    a word can end up in the bar beside its own. "Export" saves the sheet as a
+    PDF on A4 pages, to print it or give it to a student, or as MusicXML.
+    MusicXML is for MuseScore, Sibelius, Dorico or Finale, to change
+    it there: the bars, chords, sections and words as you see them, with repeat
+    signs when "Compact" is on. The slashes make no sound. MuseScore shows D.S.
+    and Coda but plays straight past them, unless you turn on its import
+    setting that infers the type of text before you open the file.
     Rows with many words get fewer and wider bars.
     "Compact" writes bars that come back only once, with repeat signs, 1st and
     2nd endings and, when it saves enough, D.C. or D.S. al Coda or al Fine.
