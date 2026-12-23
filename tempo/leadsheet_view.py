@@ -18,10 +18,11 @@ HINT_COMPACT = ('Click a bar to play from it. Double-click to change its chords 
 WIDTH = 1000.0  # the page is designed this wide, then scaled to the window
 A4 = 2 ** 0.5
 BRACKET = 18  # room above a row for the brackets of 1st and 2nd endings
+MARKS = 25  # room above a row for Coda, Fine, D.S. ...
 CHORDS, STAFF, SPACE = 36, 32, 8  # height of the chords and the staff, and the space between two staff lines
 VERSE = 18  # height of a line of words
 _SPLIT = re.compile(r'^([A-G])([#b]?)([^/]*)(/.*)?$')
-_CLEF, _SHARP, _FLAT, _SLASH, _REST, _QUARTER, _EIGHTH = '\ue050', '\ue262', '\ue260', '\ue101', '\ue4e3', '\ue1d5', '\ue1d7'
+_CLEF, _SHARP, _FLAT, _SLASH, _REST, _QUARTER, _EIGHTH, _SEGNO, _CODA = '\ue050', '\ue262', '\ue260', '\ue101', '\ue4e3', '\ue1d5', '\ue1d7', '\ue047', '\ue048'
 _SHARPS_AT, _FLATS_AT = (0, 1.5, -0.5, 1, 2.5, 0.5, 2), (2, 0.5, 2.5, 1, 3, 1.5, 3.5)  # spaces below the top line
 _SIGN = re.compile(r'([#♯♭]|(?<=[A-G])b|b(?=\d))')  # sharps and flats in the name of a chord or key
 _fonts = {}
@@ -131,20 +132,21 @@ class SheetView(QWidget):
         per_row = self.sheet['per_row']
         room = x1 - x0 - left
         most = max(per_row, min(2 * per_row, int(room / (110 * s))))
+        self.ended = {c['group'] for b in self.blocks for run in b['runs'] for c in run if c['ending'] is not None}
         y = self.page.top() + 142 * s
         self.head_bottom = y
         for block in self.blocks:
-            at, bracket_rows = self._places(block['runs'], per_row, most)
-            written = [c for run in block['runs'] for c in run]
             top = y
-            for r in range(at[-1][0] + 1):
-                mine = [(c, n, cell) for (q, c, n), cell in zip(at, written) if q == r]
+            for r, mine in enumerate(self._rows(block, per_row, most, x0 + left, room)):
                 row = {'top': y, 'x0': x0, 'cells': [], 'name': '', 'label': None}
                 if r == 0 and block['name']:
                     row['name'] = block['name']
                     row['label'] = QRectF(x0, y - (0 if above else 7 * s), min(width(block), x1 - x0), 24 * s)
                     y += 28 * s if above else 0
-                y += BRACKET * s if r in bracket_rows else 0
+                if any(cell['marks'] for _, _, cell in mine) and not (row['name'] and above):
+                    y += MARKS * s
+                row['marks'] = y - (11 if row['name'] and above else 6) * s  # beside the name when that is above
+                y += BRACKET * s if any(cell['ending'] is not None for _, _, cell in mine) else 0
                 hit = y
                 y += CHORDS * s
                 row['staff'] = y
@@ -170,6 +172,63 @@ class SheetView(QWidget):
         self.setMinimumHeight(int(self.page.bottom() + 12))
         self.update()
 
+    def _rows(self, block, per_row, most, x, room):
+        """The rows of a block as [(column, columns, cell)], with fewer bars where the words need the room."""
+        written = [c for run in block['runs'] for c in run]
+
+        def rows(per_row, most):
+            at = self._places(block['runs'], per_row, most)
+            return [[(c, n, cell) for (q, c, n), cell in zip(at, written) if q == r] for r in range(at[-1][0] + 1)]
+        out = rows(per_row, most)
+        if not self.words or not self.show_words:
+            return out
+        roomier = [(per_row, per_row)] + ([(4, 4)] if per_row in (5, 6, 7) else [])  # halves of those would be odd
+        for n, most in roomier:  # endings under each other instead of beside each other, then fewer bars
+            if self._give_room(out, per_row, x, room) == out:
+                break
+            per_row, out = n, rows(n, most)
+        return self._give_room(out, per_row, x, room)
+
+    def _give_room(self, rows, per_row, x, room):
+        """Rows with half as many bars where the words don't fit on one line."""
+        fm = QFontMetricsF(_font(13.5 * self.s))
+
+        def crowded(row):
+            rects = [QRectF(x + c * room / n, 0, room / n, 0) for c, n, _ in row]
+            cells = [cell for _, _, cell in row]
+            for said in self._said(cells).values():
+                for rect, cell, (_, text) in zip(rects, cells, said):
+                    if fm.horizontalAdvance(text) > rect.right() - 5 * self.s - self._inside(rect, cell)[0]:
+                        return True
+            return False
+
+        def split(cells, n):
+            """Cells for one row, or for several with fewer bars."""
+            row = [(c, max(n, len(cells)), cell) for c, cell in enumerate(cells)]
+            if not crowded(row):
+                return [row]
+            at = [k for k, cell in enumerate(cells) if k and cell['first']]
+            if at:  # first of all, the endings go on rows of their own
+                return [q for a, b in zip([0] + at, at + [len(cells)]) for q in split(cells[a:b], n)]
+            if n % 2 or n < 4:
+                return [row]
+            return [q for a in range(0, len(cells), n // 2) for q in split(cells[a:a + n // 2], n // 2)]
+        out, moved = [], False
+        for row in rows:
+            under = row[0][0] > 0  # endings below the ones above them
+            if crowded(row) or (under and moved):
+                out += split([cell for _, _, cell in row], per_row)
+                moved = True
+            else:
+                out.append(row)
+                moved = moved and under
+        return out
+
+    def _said(self, cells):
+        """The words of a row for every time it is played: {time: [(beat, text) of each cell]}."""
+        return {k: [(self.words[c['bars'][c['passes'].index(k)]] or (0, '')) if k in c['passes'] else (0, '') for c in cells]
+                for k in sorted({k for c in cells for k in c['passes']})}
+
     def _place_words(self, row, rects, cells, y):
         """Decide which words stand under the bars of a row, and where. -> the bottom of the row
         row['verses']: [(label, times it is for or None, top, [(cell in the row, x, [lines])])]."""
@@ -177,17 +236,16 @@ class SheetView(QWidget):
         row['verses'], row['changing'] = [], False
         if not self.words or not self.show_words:
             return y + 2 * s
-        times = max(c['times'] for c in cells)
-        said = [[(self.words[c['bars'][c['passes'].index(k)]] or (0, '')) if k in c['passes'] else (0, '')
-                 for c in cells] for k in range(times)]
+        said = self._said(cells)
         groups = []  # times that are sung with the same words share a line
-        for k in range(times):
+        for k in said:
             if any(t for _, t in said[k]):
                 same = next((g for g in groups if [t for _, t in said[g[0]]] == [t for _, t in said[k]]), None)
                 if same:
                     same.append(k)
                 else:
                     groups.append([k])
+        after = next((c for c in cells if c['jump']), None)  # names the time after a jump
         f = _font(13.5 * s)
         fm = QFontMetricsF(f)
         row['changing'] = len(groups) > 4 and not self.printing  # too many verses: show the one that is sung
@@ -203,7 +261,8 @@ class SheetView(QWidget):
                     beats = self.sheet['bars'][cell['show']]['beats']
                     x = first + (last - first) * beat / beats if len(lines) == 1 else first
                     put.append((i, max(first, min(x, end - fm.horizontalAdvance(lines[0]))), lines))
-            label = ', '.join(str(k + 1) for k in g) + '.' if times > 1 and len(groups) > 1 else ''
+            label = ('' if len(groups) < 2 else ', '.join(
+                leadsheet.time_name(after, k) if k >= leadsheet.JUMP else '%d.' % (k + 1) for k in g))
             high = max(len(p[2]) for p in put) * VERSE * s
             row['verses'].append((label, g, y, put))
             heights.append(high)
@@ -219,10 +278,9 @@ class SheetView(QWidget):
 
     @staticmethod
     def _places(runs, per_row, most):
-        """(row, column, columns in that row) of every written bar, and the rows that need room for a
-        bracket above them. A run starts on a new row unless it fits in the rest of this one. All endings
+        """(row, column, columns in that row) of every written bar. A run starts on a new row unless it fits in the rest of this one. All endings
         of a repeat share a row, with narrower bars when needed: up to `most`, then they go under it."""
-        at, brackets, columns = [], set(), {}
+        at, columns = [], {}
         r = c = 0
         for run in runs:
             if c and c + len(run) > per_row:
@@ -241,12 +299,10 @@ class SheetView(QWidget):
                     limit = max(per_row, c + n) if c + n <= most else per_row
                 elif c >= limit:
                     r, c = r + 1, 0
-                if cell['ending'] is not None:
-                    brackets.add(r)
                 at.append((r, c))
                 c += 1
                 columns[r] = max(per_row, c, columns.get(r, 0))
-        return [(r, c, columns[r]) for r, c in at], brackets
+        return [(r, c, columns[r]) for r, c in at]
 
     # ---------- following the music, and the mouse ----------
     def set_pos(self, t):
@@ -261,7 +317,7 @@ class SheetView(QWidget):
             before = self._time_shown()
             old, self.cur = self.cur, i
             if self._time_shown() != before:
-                self.update()  # another time through a repeat: other words and counts
+                self.update()  # another time through a repeat: other words
             else:
                 for k in (old, i):
                     if k in self.where:
@@ -274,11 +330,11 @@ class SheetView(QWidget):
         return self.cells[self.where[bar]][0]
 
     def _time_shown(self):
-        """The repeat that is playing and which time it is played."""
+        """The repeat that is playing (None outside repeats) and which time it is played."""
         if self.cur not in self.where:
             return None
         cell = self.cells[self.where[self.cur]][1]
-        return None if cell['group'] is None else (cell['group'], cell['passes'][cell['bars'].index(self.cur)])
+        return cell['group'], cell['passes'][cell['bars'].index(self.cur)]
 
     def show_playing(self):
         if self.cur in self.where:
@@ -289,16 +345,20 @@ class SheetView(QWidget):
         """All bars that are written in the same place as this one."""
         return list(self.cells[self.where[bar]][1]['bars']) if bar in self.where else [bar]
 
-    def _time_now(self, group):
-        """Which time a repeat is being played, from 0, or None when the music is somewhere else."""
-        now = self._time_shown()
-        return now[1] if now and now[0] == group else None
+    def _time_now(self, cell):
+        """Which of the times this bar is played the music is at, or None when it is somewhere else in the sheet."""
+        group, k = self._time_shown() or (None, None)
+        if k is None:
+            return None
+        if k >= leadsheet.JUMP:  # after a jump back: the bars that are played again
+            return k if k in cell['passes'] else next((q for q in cell['passes'] if q >= leadsheet.JUMP), None)
+        return k if group == cell['group'] and k in cell['passes'] else None
 
     def _bar_of(self, k):
         """The bar a click on cell k means: the one of the time that is being played, else the first."""
         cell = self.cells[k][1]
-        now = self._time_now(cell['group'])
-        return cell['bars'][cell['passes'].index(now)] if now in cell['passes'] else cell['bars'][0]
+        now = self._time_now(cell)
+        return cell['bars'][0 if now is None else cell['passes'].index(now)]
 
     def _cell_at(self, p):
         return next((k for k, (r, _) in enumerate(self.cells) if r.contains(p)), -1)
@@ -409,6 +469,38 @@ class SheetView(QWidget):
         if cell['last'] and cell['close']:
             p.drawLine(QPointF(x1, y), QPointF(x1, y + 24 * s))
 
+    def _counted(self, cell):
+        """Whether "x4" goes above this bar: the one with the closing repeat sign, or where the repeat starts
+        when it has endings, which close it more than once. A plain repeat sign already means twice."""
+        return cell['times'] > 2 and cell['open' if cell['group'] in self.ended else 'close']
+
+    def _marks(self, p, r, row, cell):
+        """Segno and Coda above the start of a bar; To Coda, Fine and D.S. al Coda above its end."""
+        s, y = self.s, row['marks']
+        p.setPen(QColor(INK))
+        f = _font(14 * s, True)
+        fm = QFontMetricsF(f)
+        x = r.left()
+        if row['name'] and row['label'].bottom() > y - 10 * s:
+            x = max(x, row['label'].right() + 10 * s)
+        for sign, name, text in (('segno', _SEGNO, ''), ('coda', _CODA, '' if row['name'] == 'Coda' else 'Coda')):
+            if sign in cell['marks']:
+                x += self._symbol(p, x, y - 5 * s, name, 27) + 6 * s
+                p.setFont(f)
+                p.drawText(QPointF(x, y), text)
+                x += fm.horizontalAdvance(text) + 12 * s
+        x = r.right()
+        for mark in reversed([m for m in cell['marks'] if m not in ('segno', 'coda')]):
+            text = {'to coda': 'To Coda', 'fine': 'Fine'}.get(mark, mark)
+            if mark == 'to coda':
+                x -= self._symbol(None, 0, 0, _CODA, 23)
+                self._symbol(p, x, y - 5 * s, _CODA, 23)
+                x -= 5 * s
+            x -= fm.horizontalAdvance(text)
+            p.setFont(f)
+            p.drawText(QPointF(x, y), text)
+            x -= 18 * s
+
     def paintEvent(self, e):
         if not self.sheet:
             return
@@ -420,7 +512,7 @@ class SheetView(QWidget):
         if clip.top() < self.head_bottom:
             self.paint_title(p)
         for row in self.rows:
-            if row['top'] - 14 * self.s < clip.bottom() and row['bottom'] + 8 * self.s > clip.top():
+            if row['top'] - 16 * self.s < clip.bottom() and row['bottom'] + 8 * self.s > clip.top():
                 self.paint_row(p, row)
         p.end()
 
@@ -496,7 +588,6 @@ class SheetView(QWidget):
             p.drawRect(box)
             p.setFont(f)
             p.drawText(box, Qt.AlignCenter, QFontMetricsF(f).elidedText(row['name'], Qt.ElideRight, box.width() - 8 * s))
-        small = _font(10.5 * s)
         for n, (k, r, cell) in enumerate(cells):
             bar = bars[cell['show']]
             first, last = self._inside(r, cell)
@@ -508,7 +599,7 @@ class SheetView(QWidget):
                 for b in range(int(bar['beats'])):
                     self._symbol(p, beat_x(b), y + 2 * SPACE * s, _SLASH)
             for j, (at, label) in enumerate(bar['chords']):
-                end = beat_x(bar['chords'][j + 1][0]) - 5 * s if j + 1 < len(bar['chords']) else r.right() - 2 * s
+                end = beat_x(bar['chords'][j + 1][0]) - 5 * s if j + 1 < len(bar['chords']) else r.right() - (34 if self._counted(cell) else 2) * s
                 p.setPen(ink)
                 self._chord(p, leadsheet.display(label, self.names, self.semis), beat_x(at), y - 13 * s, end - beat_x(at))
             # the line after this bar
@@ -525,14 +616,14 @@ class SheetView(QWidget):
                     p.fillRect(QRectF(r.right() - 5.5 * s, y, 1.2 * s, STAFF * s), ink)
             if cell['ending'] is not None:
                 self._bracket(p, r, cell)
-            p.setFont(small)
-            fm = QFontMetricsF(small)
-            now_time = self._time_now(cell['group']) if cell['open'] and not self.printing else None
-            count = ('' if not cell['open'] else '%d of %d' % (now_time + 1, cell['times']) if now_time is not None
-                     else '%d×' % cell['times'] if cell['times'] > 2 else '')
-            if count:
-                p.setPen(QColor(RED))
-                p.drawText(QPointF(r.right() - 5 * s - fm.horizontalAdvance(count), r.top() + 9 * s), count)
+            if self._counted(cell):
+                p.setPen(ink)
+                f = _font(16 * s, True)
+                p.setFont(f)
+                text = '×%d' % cell['times']
+                p.drawText(QPointF(r.right() - 6 * s - QFontMetricsF(f).horizontalAdvance(text), y - 13 * s), text)
+            if cell['marks']:
+                self._marks(p, r, row, cell)
             note = '  '.join(leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
             if note:
                 p.setPen(QColor(SOFT))
@@ -548,8 +639,7 @@ class SheetView(QWidget):
         f = _font(13.5 * s)
         fm = QFontMetricsF(f)
         p.setFont(f)
-        playing = next((t for t in (self._time_now(c['group']) for _, _, c in cells if c['group'] is not None)
-                        if t is not None), None)
+        playing = next((t for t in (self._time_now(c) for _, _, c in cells if len(c['bars']) > 1) if t is not None), None)
         if self.printing:
             playing = None
         shown = row['verses']
