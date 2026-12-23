@@ -16,10 +16,11 @@ import numpy as np
 
 from . import beats as beats_mod
 from . import chords as chords_mod
+from . import naming
 from . import parts as parts_mod
 from . import progress
 
-VERSION = 3
+VERSION = 4
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -148,18 +149,6 @@ def _unit(X):
     return X / (np.linalg.norm(X, axis=-1, keepdims=True) + 1e-9)
 
 
-def _part_names(kinds):
-    """Names for the parts; verses are numbered when there are several."""
-    names, verses = [], 0
-    for k in kinds:
-        name = parts_mod.NAMES[k]
-        if name == 'Verse' and kinds.count(k) > 1:
-            verses += 1
-            name = 'Verse %d' % verses
-        names.append(name)
-    return names
-
-
 def analyse(mono, P=None, act=None, band=None, P2=None):
     """mono: float32 at 22050 Hz. Returns the data for the lead sheet, including 'segments' (sections
     named Verse 1, Chorus...). band: the same song without drums and vocals, if
@@ -219,8 +208,9 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
     if len(bars) >= 2:
         be = np.r_[beats[bars], end]
         if len(bars) >= 8:
-            first, kinds, cut = parts_mod.find(mono, be)
-            names = _part_names(kinds)
+            first, kinds, cut, features, heard = parts_mod.find(mono, be)
+            names = naming.names_of(kinds)
+            out['parts'] = naming.pack(naming.summary(features, heard))
         else:  # too short to have parts
             first, names, cut = [0], ['A'], np.zeros(len(bars))
         out['cuts'] = [[round(float(t), 2), round(float(c), 2)] for t, c in zip(be[:-1], cut)]
@@ -414,8 +404,9 @@ def build(sheet, sections, source, mine, duration):
         if not marks:
             out['sections'] = [{'name': '', 'a': 0, 'b': n, 'marker': None}]
         else:
-            if source == 'edited':
-                t0 = np.array([b['t'] for b in bars])
+            t0 = np.array([b['t'] for b in bars])
+            exact = all(np.min(np.abs(t0 - s['t'])) < 0.02 for _, s in marks if s['t'] > t0[0])  # on the bar lines
+            if source == 'edited' or exact:
                 at = [int(np.argmin(np.abs(t0 - s['t']))) for _, s in marks]
             else:
                 at = _place([s['t'] for _, s in marks], bars, sheet.get('cuts'))

@@ -1,4 +1,5 @@
 parts.npz: a network that finds the parts of a song (intro, verse, chorus, ...), trained for Tempo.
+naming.npz: a smaller network that names them from the lyrics, the sound and the harmony, trained for Tempo.
 
 Training data
 -------------
@@ -13,3 +14,5 @@ Spectrograms: "Beat This! Spectrograms for Beat and Downbeat Tracking", J. Schlu
   Changes: reduced to averages per bar; only the network trained on them is included here.
 
 Bar lines: "Beat This! Annotations", https://github.com/CPJKU/beat_this_annotations
+
+Lyrics (naming.npz only): timed lyrics from LRCLIB, https://lrclib.net. No lyrics are included here.

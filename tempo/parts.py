@@ -68,22 +68,24 @@ def _linear(x, w, name):
     return x @ w[name + '.weight'].T + w[name + '.bias']
 
 
-def _network(x, w):
-    """x: bar_features() -> (bars, 1 + kinds): log odds of a new part, then a score for every kind."""
-    n = len(x)
-    z = x - x.mean(axis=(0, 1))
-    z = (z / (np.sqrt((z ** 2).mean(axis=(0, 1))) + 0.1)).reshape(n, -1)
-    loud = x[:, :, :64]
-    level = np.concatenate([loud - loud.mean(axis=2, keepdims=True), x[:, :, 64:]], axis=2).reshape(n, -1)
-    pad = np.pad(loud, ((0, 0), (0, 0), (4, 4)))
-    size = np.convolve(np.pad(np.ones(64), 4), np.ones(9), mode='valid')
-    smooth = np.lib.stride_tricks.sliding_window_view(pad, 9, axis=2).sum(axis=-1) / size
-    u, v = _unit(z), _unit((loud - smooth).reshape(n, -1))
-    S = np.stack([u @ u.T, v @ v.T])
+def _place(n):
+    """Where every bar is in the song."""
     bar = np.arange(n)
-    place = np.stack([bar / n, np.minimum(bar / 16, 1), np.minimum((n - bar) / 16, 1), np.full(n, n / 128)], axis=1)
-    y = _linear(np.c_[z, level], w, 'inp') + _linear(np.c_[_changes(S), place], w, 'edge')
-    far = np.clip(bar[None] - bar[:, None], -REACH, REACH) + REACH
+    return np.stack([bar / n, np.minimum(bar / 16, 1), np.minimum((n - bar) / 16, 1), np.full(n, n / 128)], axis=1)
+
+
+def band_shape(x):
+    """The loudness of every band next to its neighbours: shows the notes more than the tone colour."""
+    loud = x[:, :, :64]
+    size = np.convolve(np.pad(np.ones(64), 4), np.ones(9), mode='valid')
+    around = np.lib.stride_tricks.sliding_window_view(np.pad(loud, ((0, 0), (0, 0), (4, 4))), 9, axis=2)
+    return loud - around.sum(axis=-1) / size
+
+
+def _blocks(y, S, w):
+    """Attention between the bars, also steered by how alike they are. S: (kinds of likeness, n, n)."""
+    n = len(y)
+    far = np.clip(np.arange(n)[None] - np.arange(n)[:, None], -REACH, REACH) + REACH
     k = 0
     while 'bl.%d.rel' % k in w:
         b = 'bl.%d.' % k
@@ -95,7 +97,20 @@ def _network(x, w):
         y = y + _linear((A @ val).transpose(1, 0, 2).reshape(n, -1), w, b + 'o')
         y = y + _linear(beats_mod._gelu(_linear(_layer_norm(y, w, b + 'n2'), w, b + 'f1')), w, b + 'f2')
         k += 1
-    return _linear(_layer_norm(y, w, 'n'), w, 'out')
+    return y
+
+
+def _network(x, w):
+    """x: bar_features() -> (bars, 1 + kinds): log odds of a new part, then a score for every kind."""
+    n = len(x)
+    z = x - x.mean(axis=(0, 1))
+    z = (z / (np.sqrt((z ** 2).mean(axis=(0, 1))) + 0.1)).reshape(n, -1)
+    loud = x[:, :, :64]
+    level = np.concatenate([loud - loud.mean(axis=2, keepdims=True), x[:, :, 64:]], axis=2).reshape(n, -1)
+    u, v = _unit(z), _unit(band_shape(x).reshape(n, -1))
+    S = np.stack([u @ u.T, v @ v.T])
+    y = _linear(np.c_[z, level], w, 'inp') + _linear(np.c_[_changes(S), _place(n)], w, 'edge')
+    return _linear(_layer_norm(_blocks(y, S, w), w, 'n'), w, 'out')
 
 
 def _log_softmax(x):
@@ -133,11 +148,12 @@ def divide(out, lengths, follows, border=1.0, kind=0.25, length=0.6, order=0.5, 
 
 def find(mono, times):
     """mono: float32 at 22050 Hz. times: bar starts and the end, in seconds.
-    -> (first bar of every part, number of its kind in NAMES, how likely a part starts at every bar)."""
+    -> (first bar of every part, number of its kind in NAMES, how likely a part starts at every bar,
+    bar_features(), what the network says about every bar)."""
     x = bar_features(beats_mod.spectrogram(mono), np.asarray(times, dtype=float))
     with np.load(WEIGHTS) as f:
         w = {k: f[k].astype(np.float64) for k in f.files}
     nets = sorted({k.split('/')[0] for k in w if '/' in k})
     out = np.mean([_network(x, {k[len(m) + 1:]: v for k, v in w.items() if k.startswith(m + '/')}) for m in nets], axis=0)
     starts, kinds = divide(out, w['lengths'], w['follows'], *w['weights'])
-    return starts, kinds, 1 / (1 + np.exp(-out[:, 0]))
+    return starts, kinds, 1 / (1 + np.exp(-out[:, 0])), x, out

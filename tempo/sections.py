@@ -1,6 +1,7 @@
 """Song sections (Intro, Verse, Chorus, ...) as markers: [{'t': seconds, 'name': str}, ...].
 
-* from_lyrics(): from timed lyrics. Lines are grouped into blocks at pauses; a block whose words
+* naming.py: from the words, the sound and the harmony together, for songs that have a lead sheet.
+* from_lyrics(): from timed lyrics alone. Lines are grouped into blocks at pauses; a block whose words
   come back is the chorus, a short repeated block just before each chorus is the pre-chorus,
   new blocks are verses, a new block late in the song is the bridge; long stretches without
   singing become Intro / Instrumental / Outro.
@@ -12,6 +13,8 @@ import json
 import re
 
 import numpy as np
+
+from . import naming
 
 COLORS = {'intro': '#8f877b', 'outro': '#8f877b', 'verse': '#6fb38a', 'pre-chorus': '#b48ad6',
           'chorus': '#e8a33d', 'bridge': '#e0708f', 'instrumental': '#5fa8c9', 'solo': '#5fa8c9'}
@@ -133,8 +136,13 @@ def for_song(song, lyrics_lines=None, lyrics_synced=False, lyrics_offset=0.0, an
     st = stored(song)
     if st is not None:
         return st, 'edited'
-    if lyrics_synced and lyrics_lines:
-        items = from_lyrics([(t + lyrics_offset, x) for t, x in lyrics_lines], duration)
+    lines = [(t + lyrics_offset, x) for t, x in lyrics_lines if t is not None] if lyrics_synced and lyrics_lines else None
+    if analysis and analysis.get('sheet'):  # everything there is to go by: words, sound and harmony together
+        items = naming.sections(analysis['sheet'], lines, (song or {}).get('title') or '')
+        if items:
+            return items, 'lyrics' if lines else 'audio'
+    if lines:
+        items = from_lyrics(lines, duration)
         if items:
             return items, 'lyrics'
     if analysis and analysis.get('segments'):
