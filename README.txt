@@ -72,6 +72,13 @@ Player (double-click a song)
     to move it, right-click to rename, delete or add markers, or to go back
     to the automatic sections. Your changes are saved and synced.
     Page Up / Page Down jump to the previous / next section.
+  - Zoom: pinch over the waveform, hold Ctrl (Cmd on a Mac) and scroll, or use
+    the small + and - buttons. The closest shows 8 seconds. Scroll sideways,
+    or drag in the small strip with the whole song, to look at another part.
+    While the song plays, the view follows it. The button with the arrow
+    shows the whole song again. Drag an edge of the frame in the strip to show
+    more or less of the song. Songs with a lead sheet also show the bar lines
+    and their numbers.
   - Loop: Set A / Set B, or drag across the waveform.
   - Each song opens at 100% speed, original pitch and no loop.
   - Change the sound output on your computer (headphones, speakers, Bluetooth)

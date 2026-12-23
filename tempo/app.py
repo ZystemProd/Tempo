@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCom
                                QPlainTextEdit, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider,
                                QSplitter, QStyleFactory, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from . import __version__, analysis, audio, devices, leadsheet, sections as sections_mod, updater
+from . import __version__, analysis, audio, devices, leadsheet, sections as sections_mod, updater, waveform
 from .analyzer import Analyzer
 from .dialogs import InfoDialog
 from .folders import data_dir, reveal
@@ -1041,7 +1041,7 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
             # afterwards (all at once, one ffmpeg each) and switched in when they are ready.
             try:
                 a = audio.decode_compact(s['path'], sr)
-                self.bus.loaded.emit(tok, a, {}, audio.peaks(a))
+                self.bus.loaded.emit(tok, a, {}, audio.peaks(a, waveform.columns(len(a) / sr)))
             except Exception as e:
                 self.bus.load_failed.emit(tok, str(e))
                 return
@@ -1101,7 +1101,7 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
         self.player.load(a, stems)
         if s['duration'] is None or abs((s['duration'] or 0) - len(a) / self.player.sr) > 1:
             self.lib.update(s['id'], ('duration',), duration=len(a) / self.player.sr)
-        self.wave.set_data(peaks, self.player.duration)
+        self.wave.set_data(peaks, self.player.duration, keep_view=self._keep_settings)
         if not getattr(self, '_keep_settings', False):
             self.set_speed(1.0)
             self._reset_pitch()
@@ -1163,6 +1163,7 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
         else:
             try:
                 self.player.play()
+                self.wave.follow()
             except Exception as e:
                 QMessageBox.warning(self, 'Sound problem', 'Could not start the sound output:\n%s' % e)
         self._update_player_ui()
@@ -1245,6 +1246,7 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
     def seek(self, t):
         self.player.seek(t)
         self.last_pos = t
+        self.wave.follow()
 
     def _enter_pressed(self):
         fw = QApplication.focusWidget()
