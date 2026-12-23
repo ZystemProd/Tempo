@@ -13,11 +13,12 @@ os.environ['TEMPO_DATA_DIR'] = os.path.join(WORK, 'data')
 sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
 
 import numpy as np  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QRadioButton  # noqa: E402
 
 import sandbox  # noqa: E402
 
 from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress, words  # noqa: E402
+from tempo.melody_editor import MelodyEditor  # noqa: E402
 
 sandbox.separate(tapp, os.path.join(WORK, 'library'))
 # the other checks, at the same time
@@ -158,10 +159,10 @@ tapp.QMessageBox.information = lambda parent, title, text: shown.append(text)
 
 def redo(choice, result):
     def answer(d):
-        for b in d.findChildren(tapp.QRadioButton) + d.findChildren(tapp.QPushButton):
+        for b in d.findChildren(QRadioButton) + d.findChildren(tapp.QPushButton):
             if b.text() == choice:
-                b.setChecked(True) if isinstance(b, tapp.QRadioButton) else b.click()
-                return isinstance(b, tapp.QRadioButton)
+                b.setChecked(True) if isinstance(b, QRadioButton) else b.click()
+                return isinstance(b, QRadioButton)
         raise AssertionError('no choice called ' + choice)
     tapp.QDialog.exec = answer
     sheet.redo.click()
@@ -189,7 +190,7 @@ def correct(d):
     return True
 
 
-tapp.MelodyEditor.exec = correct
+MelodyEditor.exec = correct
 w._sheet_edit_melody(6)
 notes = [b['notes'] for b in w.sheet['bars']]
 assert [i for i, (a, b) in enumerate(zip(plain, notes)) if a != b] == [6] and w.sheet['bars'][6]['sung_edited']

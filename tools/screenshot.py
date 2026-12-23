@@ -39,6 +39,7 @@ _sd.OutputStream = _Stream
 sys.modules['sounddevice'] = _sd
 
 from tempo import app as tapp, audio  # noqa: E402
+from tempo.songlist import drag_pixmap  # noqa: E402
 
 out_dir = sys.argv[1] if len(sys.argv) > 1 else 'screens'
 os.makedirs(out_dir, exist_ok=True)
@@ -103,7 +104,7 @@ from PySide6.QtCore import QPoint  # noqa: E402
 rect = side.visualItemRect(target)
 cursor_at = side.viewport().mapTo(w, rect.center() + QPoint(30, 0))
 painter = QPainter(shot)
-painter.drawPixmap(cursor_at, tapp.drag_pixmap('\u266a  Black or White (Single Version)', shot.devicePixelRatio()))
+painter.drawPixmap(cursor_at, drag_pixmap('\u266a  Black or White (Single Version)', shot.devicePixelRatio()))
 painter.setPen(tapp.QColor('#ffffff'))
 painter.setBrush(tapp.QColor('#000000'))
 arrow = [cursor_at + QPoint(*xy) for xy in ((0, 0), (0, 16), (4, 12), (7, 18), (9, 17), (6, 11), (11, 11))]

@@ -155,7 +155,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
 
 
-from tempo import app as tapp  # noqa: E402
+from tempo import app as tapp, lyrics  # noqa: E402
 
 sandbox.separate(tapp, os.path.join(WORK, 'window'))
 
@@ -169,7 +169,7 @@ def search(query, title='', artist='', duration=None):
     return [{'trackName': title, 'plainLyrics': 'words of ' + title}]
 
 
-tapp.lyrics.search = search
+lyrics.search = search
 tapp.updater.find_update = lambda: {'tag_name': 'v0'}
 QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
 told = []
