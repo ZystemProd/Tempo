@@ -1,12 +1,11 @@
 """The lead sheet as a MusicXML file, for MuseScore, Sibelius, Dorico and Finale.
 
 document() writes the bars of leadsheet.plain() or leadsheet.compact(): chords, section names, words, repeats,
-endings and jumps. Every beat is a slash, because the melody is not known. A bar that gets a melody one day only
-needs other notes from _notes().
+endings and jumps, with the notes of the melody. Bars without a melody have a slash on every beat.
 """
 import re
 
-from . import __version__, leadsheet
+from . import __version__, leadsheet, notation
 
 QUARTER = 24  # length of a quarter note in the file
 _BAD = re.compile('[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')  # not allowed in XML
@@ -130,17 +129,113 @@ def _numbers(cell):
     return ','.join(str(k + 1) for k in cell['ending'])
 
 
-def _notes(beats, beat, fifths, lyrics):
-    """The notes of a bar: a slash on every beat. lyrics: for every beat the <lyric> elements."""
+def _slashes(beats, beat, fifths, lyrics):
+    """A bar without a melody: a slash on every beat. lyrics: for every beat the <lyric> elements."""
     pitch = '<pitch><step>B</step>%s<octave>4</octave></pitch>' % ('<alter>-1</alter>' if fifths < 0 else '')
     return ['<note>%s<duration>%d</duration><voice>1</voice><type>%s</type><stem>none</stem><notehead>slash</notehead>%s</note>'
             % (pitch, beat, 'eighth' if beat < QUARTER else 'quarter', ''.join(lyrics[b])) for b in range(beats)]
 
 
-def document(sheet, blocks, names, semis, info, words=None, rows=()):
+def _melody(sheet, cells, key, semis):
+    """The notes of every written bar, from notation.written(), or None where nobody sings."""
+    up, spell, fifths = leadsheet.written_up(sheet, semis) + semis, notation.spelling(key), leadsheet.key_signature(key)
+    at = [leadsheet.sung_bar(sheet, cell) for cell in cells]
+    out = []
+    for n, i in enumerate(at):
+        bar = sheet['bars'][i]
+        beats = sheet['meter'] if n + 1 == len(at) else int(bar['beats'])
+        out.append(notation.written(bar['notes'], beats, sheet['meter'] == 6, spell, fifths, up, bar['tied'])
+                   if bar['notes'] else None)
+    # a note only goes on in the next written bar when that is also the next one in the song
+    for n, events in enumerate(out):
+        after = out[n + 1] if n + 1 < len(out) and at[n + 1] == at[n] + 1 else None
+        joined = bool(events and after and events[-1]['tie'] and after[0]['tied'] and events[-1]['midi'] == after[0]['midi'])
+        if events:
+            events[-1]['tie'] = joined
+        if n + 1 < len(out) and out[n + 1]:
+            out[n + 1][0]['tied'] = joined
+        if n == 0 and events:
+            events[0]['tied'] = False
+    return out
+
+
+def _beams(events):
+    """The <beam> elements of every note."""
+    out = [''] * len(events)
+    count = [notation.BEAMS.get(e['value'], 0) if e['group'] is not None else 0 for e in events]
+    for level in range(1, max(count, default=0) + 1):
+        joins = lambda a, b: (0 <= a and b < len(events) and events[a]['group'] == events[b]['group']
+                              and min(count[a], count[b]) >= level)
+        for i in range(len(events)):
+            if count[i] >= level:
+                before, after = joins(i - 1, i), joins(i, i + 1)
+                first = i == 0 or events[i - 1]['group'] != events[i]['group']
+                word = ('continue' if before and after else 'end' if before else 'begin' if after else
+                        'forward hook' if first else 'backward hook')
+                out[i] += '<beam number="%d">%s</beam>' % (level, word)
+    return out
+
+
+def _tuplets(events):
+    """Where the brackets of triplets start and end: ({first notes}, {last notes})."""
+    starts, stops, size = set(), set(), 0
+    for i, e in enumerate(events):
+        if e['three']:
+            if not size:
+                starts.add(i)
+            size += e['ticks']
+            after = events[i + 1] if i + 1 < len(events) else None
+            if not after or not after['three'] or after['at'] // notation.BEAT != e['at'] // notation.BEAT:
+                stops.add(i)
+                size = 0
+    return starts, stops
+
+
+def _notes(events, beat, lyrics):
+    """The notes and rests of a bar with a melody. lyrics: for every event the <lyric> elements."""
+    beams, (starts, stops) = _beams(events), _tuplets(events)
+    out = []
+    for i, e in enumerate(events):
+        rest = e['midi'] is None
+        m = '<rest/>' if rest else '<pitch><step>%s</step>%s<octave>%d</octave></pitch>' % (
+            notation.LETTERS[e['letter']], '<alter>%d</alter>' % e['alter'] if e['alter'] else '', e['octave'])
+        m += '<duration>%d</duration>' % (e['ticks'] * beat // notation.BEAT)
+        ties = ('stop',) * bool(e['tied']) + ('start',) * bool(e['tie'])
+        m += ''.join('<tie type="%s"/>' % t for t in ties)
+        m += '<voice>1</voice><type>%s</type>%s' % (e['value'], '<dot/>' * e['dots'])
+        if e['sign'] is not None:
+            m += '<accidental>%s</accidental>' % {1: 'sharp', -1: 'flat', 0: 'natural'}[e['sign']]
+        if e['three']:
+            m += '<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>'
+        m += beams[i]
+        more = ''.join('<tied type="%s"/>' % t for t in ties)
+        more += '<tuplet type="start"/>' if i in starts else ''
+        more += '<tuplet type="stop"/>' if i in stops else ''
+        out.append('<note>%s%s%s</note>' % (m, '<notations>%s</notations>' % more if more else '', ''.join(lyrics[i])))
+    return out
+
+
+def _under(words, places):
+    """Which note each word of a bar goes under. words: [(beat, word)]; places: the beats of the notes.
+    Only the start of a line is known, so the words go to the notes near them, in order and each to its own while
+    there are enough notes."""
+    best = [(0.0, [])]  # best[j]: the words so far, with the last one under note j - 1
+    for at, _ in words:
+        row = []
+        for j, place in enumerate(places):
+            options = [(cost + (1.5 if j + 1 == k else 0.0), under) for k, (cost, under) in enumerate(best)
+                       if under is not None and k <= j + 1]
+            cost, under = min(options, key=lambda x: x[0], default=(0.0, None))
+            row.append((cost + abs(place - at), under + [j]) if under is not None else (0.0, None))
+        best = [(0.0, None)] + row
+    return min((x for x in best if x[1] is not None), key=lambda x: x[0])[1]
+
+
+def document(sheet, blocks, names, semis, info, words=None, rows=(), melody=False):
     """The text of a MusicXML file.
     sheet: from leadsheet.build(); blocks: from leadsheet.plain() or compact(); info: title, artist, key and bpm as
-    the window shows them; words: from leadsheet.timed_words(); rows: numbers of the written bars that start a row."""
+    the window shows them; words: from leadsheet.timed_words(); rows: numbers of the written bars that start a row;
+    melody: write the notes, where there are any."""
     meter = sheet['meter']
     eighths = meter == 6  # 6/8, as on the page
     beat = QUARTER // 2 if eighths else QUARTER
@@ -167,6 +262,8 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
             '<part id="P1">']
     cells = [(cell, c == 0 and r == 0 and block['name'], cell is block['runs'][-1][-1], run)
              for block in blocks for r, run in enumerate(block['runs']) for c, cell in enumerate(run)]
+    sung_bars = _melody(sheet, [cell for cell, *_ in cells], info.get('key'), semis) if melody else [None] * len(cells)
+    slashes = False
     ended = {cell['group'] for cell, *_ in cells if cell['ending'] is not None}
     again = any('with repeats' in mark for cell, *_ in cells for mark in cell['marks'])
     upbeat = len(cells) > 1 and sheet['bars'][cells[0][0]['show']]['beats'] < meter
@@ -188,6 +285,13 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
                 '<ending number="%s" type="start">%s</ending>' % (_numbers(cell), ' '.join('%d.' % (k + 1) for k in cell['ending']))
                 if cell['first'] else '',
                 '<repeat direction="forward"/>' if cell['open'] else ''))
+        events = sung_bars[n]
+        quiet = (not events and all(c in ('N', 'N.C.') for _, c in bar['chords'])
+                 and not any(words[i] for i in cell['bars']))  # nothing to write but a rest
+        style = ''
+        if slashes == bool(events or quiet):  # MuseScore makes no sound in these bars
+            slashes = not slashes
+            style = '<measure-style><slash type="%s" use-stems="no"/></measure-style>' % ('start' if slashes else 'stop')
         # clef, key and time
         shown = meter if first and upbeat else beats  # an upbeat is a short bar, not another time signature
         change = '<time><beats>%d</beats><beat-type>%d</beat-type></time>' % (shown, 8 if eighths else 4) if shown != time else ''
@@ -195,10 +299,9 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
         if first:
             m.append('<attributes><divisions>%d</divisions><key><fifths>%d</fifths><mode>%s</mode></key>%s'
                      '<clef><sign>G</sign><line>2</line></clef>'
-                     '<measure-style><slash type="start" use-stems="no"/></measure-style></attributes>'
-                     % (QUARTER, fifths, 'minor' if minor else 'major', change))
-        elif change:
-            m.append('<attributes>%s</attributes>' % change)
+                     '%s</attributes>' % (QUARTER, fifths, 'minor' if minor else 'major', change, style))
+        elif change or style:
+            m.append('<attributes>%s%s</attributes>' % (change, style))
         # what is written above the start of the bar
         if name:
             m.append(_direction('<rehearsal enclosure="rectangle" font-weight="bold">%s</rehearsal>' % _text(name)))
@@ -230,26 +333,33 @@ def document(sheet, blocks, names, semis, info, words=None, rows=()):
             jumps.append('<sound %s/>' % ('tocoda="coda"' if mark == 'to coda' else 'fine="yes"' if mark == 'fine' else
                                           'dacapo="yes"' if mark.startswith('D.C.') else 'dalsegno="segno"'))
         # the notes and the words
-        lyrics, sung = [[] for _ in range(beats)], False
+        starts = [i for i, e in enumerate(events or ()) if e['midi'] is not None and not e['tied']]
+        starts = starts or [i for i, e in enumerate(events or ()) if e['midi'] is not None]
+        lyrics = [[] for _ in (events or range(beats))]
         for v, (label, times) in enumerate(verses):
             k = next((k for k in times if k in cell['passes']), None)
             if k is None:
                 continue
+            sung = words[cell['bars'][cell['passes'].index(k)]]
+            if starts:
+                under = [starts[j] for j in _under(sung, [events[i]['at'] / notation.BEAT for i in starts])]
+            else:
+                under = [min(int(at), beats - 1) for at, _ in sung]
             said = {}
-            for at, word in words[cell['bars'][cell['passes'].index(k)]]:
-                said.setdefault(min(int(at), beats - 1), []).append(word)
-            for b in sorted(said):
-                text = ' '.join(said[b])
+            for i, (_, word) in zip(under, sung):
+                said.setdefault(i, []).append(word)
+            for i in sorted(said):
+                text = ' '.join(said[i])
                 if label and v not in labelled:
                     labelled.add(v)
                     text = label + '\u00a0' + text
-                lyrics[b].append('<lyric number="%d"><syllabic>single</syllabic><text>%s</text></lyric>' % (v + 1, _text(text)))
-                sung = True
-        if not sung and all(c in ('N', 'N.C.') for _, c in bar['chords']):
+                lyrics[i].append('<lyric number="%d"><syllabic>single</syllabic><text>%s</text></lyric>' % (v + 1, _text(text)))
+        if quiet:
             m += ['<note><rest measure="yes"/><duration>%d</duration><voice>1</voice></note>' % (beats * beat)] + jumps
         else:
-            notes = _notes(beats, beat, fifths, lyrics)
-            m += notes[:(beats + 1) // 2] + jumps + notes[(beats + 1) // 2:]
+            notes = _notes(events, beat, lyrics) if events else _slashes(beats, beat, fifths, lyrics)
+            half = next((i for i, e in enumerate(events) if 2 * e['at'] >= beats * notation.BEAT), len(events)) if events else (beats + 1) // 2
+            m += notes[:half] + jumps + notes[half:]
         # the line after the bar
         style = 'light-heavy' if cell['close'] or last else 'light-light' if ends and not cells[n + 1][0]['open'] else ''
         ending = ''

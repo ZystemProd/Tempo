@@ -135,6 +135,7 @@ for compact in (False, True):
     score = xml.dom.minidom.parse(xml_file)
     assert len(score.getElementsByTagName('measure')) == len(sheet.view.cells), 'bars are missing from the MusicXML file'
     assert score.getElementsByTagName('harmony'), 'no chords in the MusicXML file'
+    assert score.getElementsByTagName('note').length > score.getElementsByTagName('notehead').length, 'no notes in the MusicXML file'
 assert any(sheet.view.shapes) and not sheet.melody.isHidden(), 'no notes on the page'
 assert not sheet.split.isHidden(), 'no way to the instruments'
 sheet.melody.setChecked(False)
