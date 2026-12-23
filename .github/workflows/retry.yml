@@ -1,0 +1,29 @@
+name: Try a build again
+
+# GitHub gives up on a job when none of its Macs is free for 15 minutes. Start those jobs again, up to
+# four times. Jobs that failed while running are left alone, because they need to be looked at.
+on:
+  workflow_run:
+    workflows: [Build and release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          JOBS=$(gh api "$RUN/attempts/$ATTEMPT/jobs?per_page=100")
+          FAILED=$(jq '[.jobs[] | select(.conclusion == "failure")] | length' <<< "$JOBS")
+          NEVER_STARTED=$(jq '[.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0)] | length' <<< "$JOBS")
+          echo "Failed: $FAILED, never started: $NEVER_STARTED"
+          if [ "$FAILED" = 0 ] && [ "$NEVER_STARTED" != 0 ]; then
+            gh api -X POST "$RUN/rerun-failed-jobs"
+          fi

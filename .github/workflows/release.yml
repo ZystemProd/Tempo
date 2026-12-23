@@ -4,6 +4,10 @@ name: Build and release
 # GitHub tags it (v1.2.3), builds the app and the instrument-splitter add-on for the computers
 # listed under "build" in packaging/targets.json, and attaches them to a new release. A release published by hand on GitHub
 # is built the same way. "Run workflow" builds and tests without releasing.
+#
+# A version that installed apps can take as a quick code-only update is published after the check on
+# Linux, within minutes. The apps are added when they are built, because that can wait long for a free
+# Mac. Other versions are published when their apps are ready. See packaging/plan.py and retry.yml.
 on:
   push:
     branches: [main]
@@ -24,18 +28,18 @@ jobs:
       runtime: ${{ steps.v.outputs.runtime }}
       app: ${{ steps.v.outputs.app }}
       splitter: ${{ steps.v.outputs.splitter }}
+      quick: ${{ steps.v.outputs.quick }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # plan.py compares with earlier versions
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           RUNTIME=$(bash packaging/fingerprint.sh)
           echo "runtime=$RUNTIME" >> "$GITHUB_OUTPUT"
-          for KIND in app splitter; do
-            ROWS=$(jq -ce --arg kind "$KIND" '.available as $a | [.build[] | $a[.][$kind] // error("unknown computer in targets.json")]' packaging/targets.json)
-            echo "$KIND=$ROWS" >> "$GITHUB_OUTPUT"
-          done
+          python3 packaging/plan.py "${{ github.repository }}" "$RUNTIME" | tee -a "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = "release" ]; then
             echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -51,6 +55,23 @@ jobs:
             echo "Building $T without publishing."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
+
+  check:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install what Tempo needs
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libegl1 libgl1 libxkbcommon0 libdbus-1-3
+          python -m pip install -q -r requirements.txt
+      - name: Try the main parts of Tempo
+        run: python tools/check.py
 
   app:
     needs: version
@@ -108,11 +129,12 @@ jobs:
         run: ditto -c -k --keepParent dist/Tempo.app ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
+          name: app-${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
   splitter:
     needs: version
+    if: needs.version.outputs.splitter != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -212,9 +234,10 @@ jobs:
           name: Tempo-update.json
           path: Tempo-update.json
 
-  release:
-    needs: [version, app, source]
-    if: needs.version.outputs.publish == 'true'
+  # A quick code-only update doesn't need the apps.
+  release-quick:
+    needs: [version, check, source]
+    if: needs.version.outputs.publish == 'true' && needs.version.outputs.quick == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -230,9 +253,44 @@ jobs:
           generate_release_notes: true
           files: out/*
 
-  release-splitter:
-    needs: [version, release, splitter]
-    if: needs.version.outputs.publish == 'true'
+  # Other updates are published together with the apps.
+  release-full:
+    needs: [version, check, source, app]
+    if: needs.version.outputs.publish == 'true' && needs.version.outputs.quick != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{Tempo,app}-*'
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: Tempo ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: out/*
+
+  # These only add files, so a newer version that was published meanwhile stays the latest.
+  add-app:
+    needs: [version, release-quick, app]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.version.outputs.tag }}" out/* --clobber --repo "${{ github.repository }}"
+
+  add-splitter:
+    needs: [version, release-quick, release-full, splitter]
+    if: >-
+      !cancelled() && needs.splitter.result == 'success' &&
+      (needs.release-quick.result == 'success' || needs.release-full.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -240,7 +298,6 @@ jobs:
           pattern: splitter-*
           path: out
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          files: out/*
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ needs.version.outputs.tag }}" out/* --clobber --repo "${{ github.repository }}"

@@ -1,0 +1,102 @@
+"""A short run through Tempo before a version is published: analyse a made-up song, open the window and
+the lead sheet, and write a PDF. No sound card or screen needed. Stops with an error when a step fails."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = tempfile.mkdtemp()
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+os.environ['TEMPO_DATA_DIR'] = os.path.join(WORK, 'data')
+sys.path.insert(0, ROOT)
+sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
+
+import numpy as np  # noqa: E402
+from PySide6.QtCore import QStandardPaths  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+QStandardPaths.setTestModeEnabled(True)
+
+
+class _Stream:
+    latency = 0.0
+
+    def __init__(self, **k):
+        pass
+
+    start = stop = close = lambda self: None
+
+
+_sd = types.ModuleType('sounddevice')
+_sd.query_devices = lambda kind=None: {'default_samplerate': 44100.0}
+_sd.OutputStream = _Stream
+sys.modules['sounddevice'] = _sd
+
+from tempo import app as tapp, audio, leadsheet_view  # noqa: E402
+
+# C, F, G and C again, a bar each at 120 beats a minute, with a click on every beat
+SR, BARS = 44100, 24
+NOTES = {'C': (131, 262, 330, 392), 'F': (175, 262, 349, 440), 'G': (98, 247, 294, 392)}
+t = np.arange(SR * 2) / SR
+click = np.sin(2 * np.pi * 1500 * t) * ((t * 2) % 1 < 0.02) * np.where(t < 0.5, 0.5, 0.25)
+bars = [sum(0.12 * np.sin(2 * np.pi * f * t) for f in NOTES['CFGC'[i % 4]]) + click for i in range(BARS)]
+mono = np.concatenate(bars).astype(np.float32)
+song = os.path.join(WORK, 'songs', 'Check.wav')
+os.makedirs(os.path.dirname(song))
+audio.write_wav(song, np.stack([mono, mono], 1), SR)
+
+out = os.path.join(WORK, 'check.json')
+subprocess.run([sys.executable, os.path.join(ROOT, 'run_tempo.py'), '--analyze', song, out, 'sections'],
+               env=dict(os.environ, TEMPO_LEADSHEET='1'), timeout=300, check=True)
+with open(out) as f:
+    found = json.load(f)
+assert not found.get('error'), found.get('error')
+assert abs(found['bpm'] - 120) < 2, found['bpm']
+assert found['sheet']['chords'], 'no chords found'
+print('analysis: %.1f bpm, %s, %d chord changes' % (found['bpm'], found['key'], len(found['sheet']['chords'])))
+
+QApplication.setApplicationName('Tempo')
+qa = QApplication([])
+qa.setStyle('Fusion')
+qa.setPalette(tapp.dark_palette())
+qa.setStyleSheet(tapp.QSS)
+
+
+def settle():
+    for _ in range(5):
+        qa.processEvents()
+
+
+w = tapp.MainWindow()
+w.analyzer.add = lambda *a, **k: None  # already analysed
+w.lib.add_paths([os.path.dirname(song)])
+sid = w.lib.songs('all', 'Check')[0]['id']
+w.lib.update(sid, key=found['key'], bpm=found['bpm'], analysis=json.dumps(found))
+w.refresh()
+s = w.lib.get(sid)
+w._pending, w.load_token = (s, False), 1
+data = audio.decode(s['path'], w.player.sr)
+w._on_loaded(1, data, {}, audio.peaks(data))
+w.show()
+settle()
+assert not w.grab().isNull()
+w.open_lead_sheet()
+settle()
+sheet = w.sheet_win
+assert w.sheet and w.sheet['bars'], 'no lead sheet'
+for compact in (False, True):
+    sheet.compact.setChecked(compact)
+    settle()
+    assert not sheet.grab().isNull() and sheet.view.rows
+    assert set(sheet.view.where) == set(range(len(w.sheet['bars']))), 'bars are missing from the sheet'
+pdf = os.path.join(WORK, 'check.pdf')
+assert leadsheet_view.write_pdf(pdf, sheet.view) and os.path.getsize(pdf) > 1000
+print('lead sheet: %d bars in %d rows' % (len(w.sheet['bars']), len(sheet.view.rows)))
+sheet.close()
+w.player.close()
+print('All right.')
+sys.stdout.flush()
+os._exit(0)  # don't wait for background threads
