@@ -1,7 +1,7 @@
 """The lead sheet window: sections with their bars and chords, following the music."""
 import re
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
@@ -10,11 +10,16 @@ from . import leadsheet
 from . import sections as sections_mod
 
 INK, BG, CELL, BAR_LINE, LINE, SOFT = '#f1ece2', '#151311', '#1f1c1a', '#6d645a', '#34302d', '#a59d91'
+HINT = 'Click a bar to play from it. Double-click to change its chords. Right-click for more.'
+HINT_COMPACT = ('Click a bar to play from it. Double-click to change its chords every time it is played. '
+                'Right-click to choose which time to play.')
+BRACKET = 20  # room above a row for the brackets of 1st and 2nd endings
 _SPLIT = re.compile(r'^([A-G])([#b]?)([^/]*)(/.*)?$')
 
 
 class SheetView(QWidget):
-    """Paints the sheet made by leadsheet.build()."""
+    """Paints the sheet made by leadsheet.build(), with every bar written out or with repeat signs.
+    In the compact sheet one written bar (a cell) stands for all the times it is played."""
     bar_clicked = Signal(int)
     bar_edit = Signal(int)
     bar_menu = Signal(int, object)
@@ -24,41 +29,94 @@ class SheetView(QWidget):
         super().__init__()
         self.setMouseTracking(True)
         self.sheet = None
+        self.compact = False
         self.names = leadsheet.note_names('')
         self.semis = 0
-        self.cur = -1
-        self.hover = -1
-        self.cells = []   # QRectF per bar
-        self.heads = []   # (QRectF, section) per section
+        self.cur = -1     # the bar that is playing
+        self.hover = -1   # the cell under the mouse
+        self.blocks = []
+        self.cells = []   # (QRectF, written bar)
+        self.heads = []   # (QRectF, block)
+        self.where = {}   # bar -> index of its cell
 
     def set_sheet(self, sheet, names, semis):
         self.sheet, self.names, self.semis = sheet, names, semis
         self.cur = self.hover = -1
+        self._write()
+
+    def set_compact(self, on):
+        if on != self.compact:
+            self.compact = on
+            self.hover = -1
+            self._write()
+
+    def _write(self):
+        self.blocks = (leadsheet.compact if self.compact else leadsheet.plain)(self.sheet) if self.sheet else []
         self._arrange()
 
     def resizeEvent(self, e):
         self._arrange()
 
     def _arrange(self):
-        self.cells, self.heads = [], []
+        self.cells, self.heads, self.where = [], [], {}
         if not self.sheet or not self.sheet['bars']:
             self.setMinimumHeight(0)
             self.update()
             return
         W = self.width()
+        per_row = self.sheet['per_row']
         left = max(96, min(170, W * 0.14))
-        cw = (W - left - 28) / self.sheet['per_row']
+        wide = W - left - 28
+        cw = wide / per_row
+        most = max(per_row, min(2 * per_row, int(wide / 110)))
         self.rh = max(44.0, min(92.0, cw * 0.36))
         y = 8.0
-        for s in self.sheet['sections']:
-            rows = (s['b'] - s['a'] + self.sheet['per_row'] - 1) // self.sheet['per_row']
-            self.heads.append((QRectF(12, y, left - 16, rows * self.rh), s))
-            for k in range(s['b'] - s['a']):
-                r, c = divmod(k, self.sheet['per_row'])
-                self.cells.append(QRectF(left + 8 + c * cw, y + r * self.rh, cw, self.rh))
-            y += rows * self.rh + 14
+        for block in self.blocks:
+            at, bracket_rows = self._places(block['runs'], per_row, most)
+            tops, top = [], y
+            for r in range(at[-1][0] + 1):
+                top += BRACKET if r in bracket_rows else 0
+                tops.append(top)
+                top += self.rh
+            self.heads.append((QRectF(12, tops[0], left - 16, top - tops[0]), block))
+            for (r, c, n), cell in zip(at, (x for run in block['runs'] for x in run)):
+                for i in cell['bars']:
+                    self.where[i] = len(self.cells)
+                self.cells.append((QRectF(left + 8 + c * wide / n, tops[r], wide / n, self.rh), cell))
+            y = top + 14
         self.setMinimumHeight(int(y + 6))
         self.update()
+
+    @staticmethod
+    def _places(runs, per_row, most):
+        """(row, column, columns in that row) of every written bar, and the rows that need room for a
+        bracket above them. A run starts on a new row unless it fits in the rest of this one. All endings
+        of a repeat share a row, with narrower bars when needed: up to `most`, then they go under it."""
+        at, brackets, columns = [], set(), {}
+        r = c = 0
+        for run in runs:
+            if c and c + len(run) > per_row:
+                r, c = r + 1, 0
+            first, limit = None, per_row
+            for cell in run:
+                if cell['first']:
+                    n = cell['length']
+                    if c + n > most or (first is None and c == per_row):
+                        under = first if first is not None and first + n <= most else 0
+                        r, c = r + 1, under
+                        if under:
+                            columns[r] = columns[r - 1]
+                    if first is None:
+                        first = c
+                    limit = max(per_row, c + n) if c + n <= most else per_row
+                elif c >= limit:
+                    r, c = r + 1, 0
+                if cell['ending'] is not None:
+                    brackets.add(r)
+                at.append((r, c))
+                c += 1
+                columns[r] = max(per_row, c, columns.get(r, 0))
+        return [(r, c, columns[r]) for r, c in at], brackets
 
     def set_pos(self, t):
         """Light up the bar at t seconds."""
@@ -71,36 +129,70 @@ class SheetView(QWidget):
         if i != self.cur:
             old, self.cur = self.cur, i
             for k in (old, i):
-                if 0 <= k < len(self.cells):
-                    self.update(self.cells[k].toAlignedRect().adjusted(-3, -3, 3, 3))
-            if i >= 0 and (old < 0 or self.cells[old].top() != self.cells[i].top()):
-                self.row_changed.emit(int(self.cells[i].top()), int(self.cells[i].height()))
+                for r in self._touched(k):
+                    self.update(r.toAlignedRect().adjusted(-3, -3, 3, 3))
+            if i >= 0 and (old < 0 or self._rect(old).top() != self._rect(i).top()):
+                self.show_playing()
 
-    def _bar_at(self, p):
-        return next((k for k, r in enumerate(self.cells) if r.contains(p)), -1)
+    def _rect(self, bar):
+        return self.cells[self.where[bar]][0]
+
+    def _touched(self, bar):
+        """What looks different when this bar starts or stops playing."""
+        if bar not in self.where:
+            return []
+        r, cell = self.cells[self.where[bar]]
+        if cell['group'] is None:
+            return [r]
+        return [r] + [q for q, x in self.cells if x['group'] == cell['group'] and x['open']]
+
+    def show_playing(self):
+        if self.cur in self.where:
+            r = self._rect(self.cur)
+            self.row_changed.emit(int(r.top()), int(r.height()))
+
+    def same_place(self, bar):
+        """All bars that are written in the same place as this one."""
+        return list(self.cells[self.where[bar]][1]['bars']) if bar in self.where else [bar]
+
+    def _time_now(self, group):
+        """Which time a repeat is being played, from 0, or None when the music is somewhere else."""
+        if group is None or self.cur not in self.where:
+            return None
+        cell = self.cells[self.where[self.cur]][1]
+        return cell['passes'][cell['bars'].index(self.cur)] if cell['group'] == group else None
+
+    def _bar_of(self, k):
+        """The bar a click on cell k means: the one of the time that is being played, else the first."""
+        cell = self.cells[k][1]
+        now = self._time_now(cell['group'])
+        return cell['bars'][cell['passes'].index(now)] if now in cell['passes'] else cell['bars'][0]
+
+    def _cell_at(self, p):
+        return next((k for k, (r, _) in enumerate(self.cells) if r.contains(p)), -1)
 
     def mousePressEvent(self, e):
-        i = self._bar_at(e.position())
-        if i >= 0 and e.button() == Qt.LeftButton:
-            self.bar_clicked.emit(i)
+        k = self._cell_at(e.position())
+        if k >= 0 and e.button() == Qt.LeftButton:
+            self.bar_clicked.emit(self._bar_of(k))
 
     def mouseDoubleClickEvent(self, e):
-        i = self._bar_at(e.position())
-        if i >= 0 and e.button() == Qt.LeftButton:
-            self.bar_edit.emit(i)
+        k = self._cell_at(e.position())
+        if k >= 0 and e.button() == Qt.LeftButton:
+            self.bar_edit.emit(self._bar_of(k))
 
     def contextMenuEvent(self, e):
         p = QPointF(e.pos())
-        i = self._bar_at(p)
-        if i < 0:
-            i = next((s['a'] for r, s in self.heads if r.contains(p)), -1)
+        k = self._cell_at(p)
+        i = self._bar_of(k) if k >= 0 else next((b['a'] for r, b in self.heads if r.contains(p)), -1)
         if i >= 0:
             self.bar_menu.emit(i, e.globalPos())
 
     def mouseMoveEvent(self, e):
-        i = self._bar_at(e.position())
+        i = self._cell_at(e.position())
         if i != self.hover:
             self.hover = i
+            self.setToolTip(self._tip(self.cells[i][1]) if i >= 0 else '')
             self.setCursor(Qt.PointingHandCursor if i >= 0 else Qt.ArrowCursor)
             self.update()
 
@@ -136,6 +228,40 @@ class SheetView(QWidget):
             p.drawText(QPointF(x, y), s)
             x += a
 
+    def _tip(self, cell):
+        """Which bars a written bar stands for, and what differs between them."""
+        if len(cell['bars']) < 2:
+            return ''
+        n = [str(i + 1) for i in cell['bars']]
+        return '\n'.join(['Bars %s and %s' % (', '.join(n[:-1]), n[-1])] +
+                         leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
+
+    def _repeat_sign(self, p, r, opens, color):
+        """A thick and a thin line with two dots, inside the left or right edge of a bar."""
+        x, d = (r.left(), 1) if opens else (r.right(), -1)
+        p.fillRect(QRectF(min(x, x + d * 4), r.top(), 4, r.height()), color)
+        p.fillRect(QRectF(min(x + d * 6.5, x + d * 8), r.top(), 1.5, r.height()), color)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        gap = min(8.0, r.height() * 0.12)
+        for dy in (-gap, gap):
+            p.drawEllipse(QPointF(x + d * 13, r.center().y() + dy), 2.4, 2.4)
+        p.setBrush(Qt.NoBrush)
+
+    def _bracket(self, p, r, cell, color, font):
+        """The part of an ending's bracket that is above this bar."""
+        y = r.top() - BRACKET + 4
+        p.setPen(QPen(color, 1.5))
+        x0, x1 = r.left() + (2 if cell['first'] else 0), r.right() - (3 if cell['last'] else 0)
+        p.drawLine(QPointF(x0, y), QPointF(x1, y))
+        if cell['first']:
+            p.drawLine(QPointF(x0, y), QPointF(x0, r.top() - 1))
+            p.setFont(font)
+            text = QFontMetricsF(font).elidedText(_times(cell['ending']), Qt.ElideRight, r.width() - 14)
+            p.drawText(QPointF(x0 + 6, y + 13), text)
+        if cell['last'] and cell['close']:
+            p.drawLine(QPointF(x1, y), QPointF(x1, r.top() - 1))
+
     def paintEvent(self, e):
         if not self.sheet:
             return
@@ -146,7 +272,7 @@ class SheetView(QWidget):
         for r, s in self.heads:
             if not r.intersects(clip):
                 continue
-            col = QColor(sections_mod.color_for(s['name'])) if s['name'] else QColor(SOFT)
+            col = QColor(sections_mod.color_for(s['color'])) if s['name'] else QColor(SOFT)
             p.fillRect(QRectF(r.left(), r.top(), 4, r.height()), col)
             f.setWeight(QFont.DemiBold)
             for px in (16, 15, 14, 13, 12):
@@ -164,32 +290,72 @@ class SheetView(QWidget):
             n = s['b'] - s['a']
             p.drawText(QPointF(r.left() + 14, r.top() + 36), '%d bar%s' % (n, '' if n == 1 else 's'))
         size = min(30.0, self.rh * 0.42)
-        for s in self.sheet['sections']:
-            col = sections_mod.color_for(s['name']) if s['name'] else SOFT
-            for i in range(s['a'], s['b']):
-                r, b = self.cells[i], self.sheet['bars'][i]
-                if not r.adjusted(-3, -3, 3, 3).intersects(clip):
-                    continue
-                now = i == self.cur
-                p.fillRect(r, QColor(col) if now else QColor('#2a2624') if i == self.hover else QColor(CELL))
-                p.setPen(QPen(QColor(LINE), 1))
-                p.drawLine(r.bottomLeft(), r.bottomRight())
-                p.setPen(QPen(QColor(BAR_LINE), 2))
-                p.drawLine(r.topLeft(), r.bottomLeft())
-                p.drawLine(r.topRight(), r.bottomRight())
-                f.setPixelSize(10)
-                p.setFont(f)
-                p.setPen(QColor(BG if now else SOFT))
-                p.drawText(QPointF(r.left() + 6, r.top() + 12), str(i + 1))
-                inner = r.adjusted(4, 5, -4, 3)
-                ch = b['chords']
-                for k, (at, label) in enumerate(ch):
-                    end = ch[k + 1][0] if k + 1 < len(ch) else b['beats']
-                    box = QRectF(inner.left() + inner.width() * at / b['beats'], inner.top(),
-                                 inner.width() * (end - at) / b['beats'], inner.height())
-                    text = leadsheet.display(label, self.names, self.semis)
-                    self._chord(p, text, box, BG if now else SOFT if text == 'N.C.' else INK, size)
+        colors = {id(c): s['color'] for s in self.blocks for run in s['runs'] for c in run}
+        bold = QFont(self.font())
+        bold.setPixelSize(11)
+        bold.setWeight(QFont.DemiBold)
+        f.setPixelSize(10)
+        f.setWeight(QFont.Normal)
+        playing = self.where.get(self.cur, -1)
+        for k, (r, cell) in enumerate(self.cells):
+            if not r.adjusted(-3, -BRACKET, 3, 3).intersects(clip):
+                continue
+            name = colors[id(cell)]
+            col = QColor(sections_mod.color_for(name) if name else SOFT)
+            b = self.sheet['bars'][cell['show']]
+            now = k == playing
+            ink, soft = QColor(BG if now else INK), QColor(BG if now else SOFT)
+            p.fillRect(r, col if now else QColor('#2a2624') if k == self.hover else QColor(CELL))
+            p.setPen(QPen(QColor(LINE), 1))
+            p.drawLine(r.bottomLeft(), r.bottomRight())
+            p.setPen(QPen(QColor(BAR_LINE), 2))
+            p.drawLine(r.topLeft(), r.bottomLeft())
+            p.drawLine(r.topRight(), r.bottomRight())
+            if cell['open']:
+                self._repeat_sign(p, r, True, ink)
+            if cell['close']:
+                self._repeat_sign(p, r, False, ink)
+            if cell['ending'] is not None:
+                self._bracket(p, r, cell, QColor(INK), bold)
+            lo, hi = r.left() + (18 if cell['open'] else 6), r.right() - (18 if cell['close'] else 6)
+            time_now = self._time_now(cell['group']) if cell['open'] else None
+            count = ('' if not cell['open'] else '%d of %d' % (time_now + 1, cell['times']) if time_now is not None
+                     else '%d×' % cell['times'])
+            p.setFont(bold)
+            wide = QFontMetricsF(bold).horizontalAdvance(count)
+            if count:
+                p.setPen(QColor(BG) if now else col)
+                p.drawText(QPointF(hi - wide, r.top() + 13), count)
+            p.setFont(f)
+            p.setPen(soft)
+            fm = QFontMetricsF(f)
+            numbers = [str(i + 1) for i in cell['bars']]
+            text = ', '.join(numbers)
+            if len(numbers) > 3 or fm.horizontalAdvance(text) > hi - lo - wide - 6:
+                text = '%s, %s … %s' % (*numbers[:2], numbers[-1]) if len(numbers) > 2 else ''
+                if not text or fm.horizontalAdvance(text) > hi - lo - wide - 6:
+                    text = numbers[0] + ' …'
+            p.drawText(QPointF(lo, r.top() + 12), text)
+            note = '  '.join(leadsheet.note_texts(self.sheet, cell, self.names, self.semis))
+            if note:
+                note = fm.elidedText(note, Qt.ElideRight, hi - lo)
+                p.drawText(QPointF((lo + hi - fm.horizontalAdvance(note)) / 2, r.bottom() - 4), note)
+            inner = QRectF(lo - 2, r.top() + 5, hi - lo + 4, r.height() - (12 if note else 2))
+            ch = b['chords']
+            for j, (at, label) in enumerate(ch):
+                end = ch[j + 1][0] if j + 1 < len(ch) else b['beats']
+                box = QRectF(inner.left() + inner.width() * at / b['beats'], inner.top(),
+                             inner.width() * (end - at) / b['beats'], inner.height())
+                text = leadsheet.display(label, self.names, self.semis)
+                self._chord(p, text, box, BG if now else SOFT if text == 'N.C.' else INK, size)
         p.end()
+
+
+def _times(passes):
+    """[0, 1, 2] -> '1.–3.', [0, 2] -> '1. 3.'"""
+    if len(passes) > 2 and passes[-1] - passes[0] == len(passes) - 1:
+        return '%d.–%d.' % (passes[0] + 1, passes[-1] + 1)
+    return ' '.join('%d.' % (k + 1) for k in passes)
 
 
 class LeadSheetWindow(QWidget):
@@ -234,6 +400,10 @@ class LeadSheetWindow(QWidget):
         self.tools = QWidget()
         t = QHBoxLayout(self.tools)
         t.setContentsMargins(0, 0, 8, 0)
+        self.compact = QPushButton('Compact', checkable=True)
+        self.compact.setToolTip('Write bars that come back once, with repeat signs and 1st and 2nd endings')
+        self.compact.toggled.connect(self._compact)
+        t.addWidget(self.compact)
         for label, ws in (('Beats per bar', (self.meter,)), ('Move bar lines', (self.earlier, self.later)),
                           ('Bars per row', (self.per_row,))):
             t.addSpacing(8)
@@ -268,8 +438,7 @@ class LeadSheetWindow(QWidget):
         self.scroll.setWidget(self.view)
         self.view.row_changed.connect(self._follow)
         v.addWidget(self.scroll, 1)
-        self.hint = QLabel('Click a bar to play from it. Double-click to change its chords. Right-click for more.',
-                           objectName='soft')
+        self.hint = QLabel(HINT, objectName='soft')
         v.addWidget(self.hint)
         QShortcut(QKeySequence(Qt.Key_F11), self, activated=lambda: self.showNormal() if self.isFullScreen()
                   else self.showFullScreen())
@@ -277,6 +446,12 @@ class LeadSheetWindow(QWidget):
                   else self.close())
         self.resize(1000, 720)
         self.show_message('')
+
+    def _compact(self, on):
+        self.view.set_compact(on)
+        self.hint.setText(HINT_COMPACT if on else HINT)
+        self.setting.emit('compact', on)
+        QTimer.singleShot(0, self.view.show_playing)  # once the scroll area knows the new height
 
     def _follow(self, top, height):
         """Keep the row that is playing, and the next one, in view."""

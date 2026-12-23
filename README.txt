@@ -83,6 +83,10 @@ Player (double-click a song)
     Click a bar to play from it, double-click to change its chords,
     right-click to rename or move sections. If the bars are wrong, change
     "Beats per bar" or move the bar lines at the top. Chords follow "Pitch".
+    "Compact" writes bars that come back only once, with repeat signs and 1st
+    and 2nd endings. A small note such as "2nd: G7" shows a detail that differs
+    one of the times. Changing a chord there changes it every time it is played,
+    unless you untick that.
   - "Export..." saves the song as MP3/WAV/M4A/FLAC with your current
     speed, pitch and instrument mix (muted / solo / volume of separated
     parts), for the whole song or just the loop. Handy for students.
