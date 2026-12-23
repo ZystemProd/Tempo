@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCom
                                QPlainTextEdit, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider,
                                QSplitter, QStyleFactory, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from . import __version__, analysis, audio, devices, leadsheet, sections as sections_mod, updater, waveform
+from . import __version__, analysis, audio, devices, sections as sections_mod, sheet_changes, updater, waveform
 from .analyzer import Analyzer
 from .dialogs import InfoDialog, UpdateDialog
 from .folders import data_dir, reveal
@@ -777,11 +777,11 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
             res = dict(res, **{k: old[k] for k in ('sheet', 'bpm', 'beats', 'downbeat') if k in old})
         fields = {'analysis': json.dumps(res)}
         if redo and not redo[0] and not failed:
-            fields.update(leadsheet.swap_corrections(s, {}))
+            fields.update(sheet_changes.swap_corrections(s, {}))
         elif made and not failed and (old.get('sheet') or {}).get('bar1') is not None:
-            mine = leadsheet.stored(s)
+            mine = sheet_changes.stored(s)
             if mine.get('shift'):
-                mine['shift'] = leadsheet.same_shift(old.get('sheet') or {}, res['sheet'], mine)
+                mine['shift'] = sheet_changes.same_shift(old.get('sheet') or {}, res['sheet'], mine)
                 fields['leadsheet'] = json.dumps(mine)
         if res.get('bpm') and (not s['bpm'] or s['bpm'] == old.get('bpm')):  # not a tempo you typed yourself
             fields['bpm'] = res['bpm']

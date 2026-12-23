@@ -7,7 +7,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QLabel, QLineEdit, QMenu, QMessageBox,
                                QPushButton, QRadioButton, QVBoxLayout)
 
-from . import audio, leadsheet, progress, sections as sections_mod
+from . import audio, chord_names, leadsheet, progress, sections as sections_mod, sheet_changes, singing
 from .leadsheet_view import LeadSheetWindow
 from .look import stem_names
 from .melody_editor import MelodyEditor
@@ -74,15 +74,15 @@ class SheetPart:
                 self.analyzer.add(s['id'], s['path'], urgent=True, sections=True, sheet=True, stems=stems,
                                   song={'key': s['key'] or '', 'lyrics': self._timed_lyrics()})
             return
-        mine = leadsheet.stored(s)
+        mine = sheet_changes.stored(s)
         self.sheet = leadsheet.build(data, self._sections(), self.wave.sec_source, mine, self.player.duration)
         if not self.sheet['bars']:
             w.show_message('No bars found in this song.')
             return
         lines = self._timed_lyrics()
-        timed = leadsheet.timed_words(lines, 0.0, self.sheet['bars']) if lines else None
-        w.show_sheet(self.sheet, data['meter'], mine, leadsheet.note_names(s['key'], self.whole), self.whole, timed,
-                     can_split=not stems, sung=leadsheet.sung_words(lines, self.sheet) if lines else None)
+        timed = singing.timed_words(lines, 0.0, self.sheet['bars']) if lines else None
+        w.show_sheet(self.sheet, data['meter'], mine, chord_names.note_names(s['key'], self.whole), self.whole, timed,
+                     can_split=not stems, sung=singing.sung_words(lines, self.sheet) if lines else None)
         w.view.set_pos(self.player.position())
 
     def _bar_lines(self):
@@ -91,7 +91,7 @@ class SheetPart:
         data = ((self._analysis_of(s) or {}).get('sheet') or {}) if s else {}
         if data.get('version') != leadsheet.VERSION:
             return []
-        return [b['t'] for b in leadsheet.build(data, [], '', leadsheet.stored(s), self.player.duration)['bars']]
+        return [b['t'] for b in leadsheet.build(data, [], '', sheet_changes.stored(s), self.player.duration)['bars']]
 
     def _timed_lyrics(self):
         """[(seconds, line), ...] of the open song; empty when its lyrics are not timed."""
@@ -117,9 +117,9 @@ class SheetPart:
         if new:
             self._sheet_draft, data = new
             try:
-                mine = leadsheet.stored(s) if self._sheet_redo.get(s['id'], (True,))[0] else {}
+                mine = sheet_changes.stored(s) if self._sheet_redo.get(s['id'], (True,))[0] else {}
                 sheet = leadsheet.build(data, [], 'audio', mine, self.player.duration)
-                w.show_draft(sheet, leadsheet.note_names(s['key'], self.whole), self.whole, data['heard'])
+                w.show_draft(sheet, chord_names.note_names(s['key'], self.whole), self.whole, data['heard'])
             except (KeyError, IndexError, TypeError, ValueError):
                 pass  # only a preview
         elif fresh:
@@ -138,22 +138,22 @@ class SheetPart:
             key = s['key'] or ''
             if key and self.whole:
                 m = key.split(' ', 1)
-                names = leadsheet.note_names(key, self.whole)
-                key = ' '.join([leadsheet.display(m[0], names, self.whole)] + m[1:])
+                names = chord_names.note_names(key, self.whole)
+                key = ' '.join([chord_names.display(m[0], names, self.whole)] + m[1:])
             bits = [s['artist'], key, '%g BPM' % round(s['bpm'] * p.speed, 1) if s['bpm'] else '',
                     'pitch %+d' % self.whole if self.whole else '']
             info = {'title': s['title'] or 'Untitled', 'artist': s['artist'] or '', 'key': key, 'pitch': bits[3],
                     'bpm': '%d' % round(s['bpm'] * p.speed) if s['bpm'] else ''}
         w.sub.setText('  ·  '.join(b for b in bits if b))
         if self.sheet and w.view.sheet is self.sheet and w.view.semis != self.whole:
-            w.view.names = leadsheet.note_names(s['key'], self.whole)
+            w.view.names = chord_names.note_names(s['key'], self.whole)
             w.view.semis = self.whole
             w.view.update()
         w.view.set_info(info)
         w.draft.set_info(info)
 
     def _save_sheet(self, **changes):
-        d = dict(leadsheet.stored(self.song), **changes)
+        d = dict(sheet_changes.stored(self.song), **changes)
         d = {k: v for k, v in d.items() if v}
         self.lib.update(self.song['id'], leadsheet=json.dumps(d) if d else '')
         self.song = self.lib.get(self.song['id'])
@@ -172,7 +172,7 @@ class SheetPart:
         if not self.song or not self.sheet:
             return
         if name == 'shift':
-            value = ((leadsheet.stored(self.song).get('shift') or 0) + value) % self.sheet['meter']
+            value = ((sheet_changes.stored(self.song).get('shift') or 0) + value) % self.sheet['meter']
         self._save_sheet(**{name: value})
 
     def _sheet_redo_ask(self):
@@ -180,7 +180,7 @@ class SheetPart:
         if not self.song or not self.sheet:
             return
         s = self.song
-        mine, before = leadsheet.corrections(s), leadsheet.stored(s).get('before')
+        mine, before = sheet_changes.corrections(s), sheet_changes.stored(s).get('before')
         d = QDialog(self.sheet_win)
         d.setWindowTitle('Redo lead sheet')
         v = QVBoxLayout(d)
@@ -198,7 +198,7 @@ class SheetPart:
         fresh = QRadioButton('Start over without my corrections')
         keep.setChecked(True)
         if mine:
-            text('You have corrected: %s.' % leadsheet.describe(mine))
+            text('You have corrected: %s.' % sheet_changes.describe(mine))
             v.addWidget(keep)
             v.addWidget(fresh)
             text('If you start over, your corrections are put aside. You can bring them back from this window.', True)
@@ -208,7 +208,7 @@ class SheetPart:
         bb.rejected.connect(d.reject)
         back = []
         if before:
-            text('Put aside earlier: %s.' % leadsheet.describe(before))
+            text('Put aside earlier: %s.' % sheet_changes.describe(before))
             b = QPushButton('Bring back these corrections', autoDefault=False)
             if mine:
                 b.setToolTip('The corrections you have now are put aside instead')
@@ -217,7 +217,7 @@ class SheetPart:
         v.addWidget(bb)
         ok = d.exec()
         if back:
-            self.lib.update(s['id'], **leadsheet.swap_corrections(self.lib.get(s['id']), before))
+            self.lib.update(s['id'], **sheet_changes.swap_corrections(self.lib.get(s['id']), before))
             if self.song and self.song['id'] == s['id']:
                 self.song = self.lib.get(s['id'])
                 self._refresh_sections()
@@ -260,9 +260,9 @@ class SheetPart:
     def _sheet_edit(self, i):
         if not self.sheet:
             return
-        names = leadsheet.note_names(self.song['key'], self.whole)
+        names = chord_names.note_names(self.song['key'], self.whole)
         bar = self.sheet['bars'][i]
-        old = '  '.join(leadsheet.display(c, names, self.whole) for _, c in bar['chords'])
+        old = '  '.join(chord_names.display(c, names, self.whole) for _, c in bar['chords'])
         here = self.sheet_win.view.same_place(i)  # compact: every time this written bar is played
         same = {k: self._sheet_same_bars(k) for k in here}
         others = {x for k in here for x in same[k]} - set(here)
@@ -289,7 +289,7 @@ class SheetPart:
         v.addWidget(bb)
 
         def save():
-            text = leadsheet.typed(box.text(), self.whole)
+            text = chord_names.typed(box.text(), self.whole)
             if not text:
                 note.setText('Write chords like C, F#m7, Bb/D or N.C. (no chord).')
                 return
@@ -305,7 +305,7 @@ class SheetPart:
     def _sheet_set_chords(self, bars, text):
         """Store the chords for these bars; None goes back to the recognised ones."""
         times = [self.sheet['bars'][k] for k in bars]
-        keep = [c for c in leadsheet.stored(self.song).get('chords') or []
+        keep = [c for c in sheet_changes.stored(self.song).get('chords') or []
                 if not any(abs(c[0] - b['t']) < 0.3 * (b['end'] - b['t']) for b in times)]
         if text is not None:
             keep += [[round(b['t'], 2), text] for b in times]
@@ -332,7 +332,7 @@ class SheetPart:
     def _sheet_set_melody(self, bars, notes):
         """Store the melody for these bars; None goes back to the recognised one."""
         times = [self.sheet['bars'][k] for k in bars]
-        keep = [c for c in leadsheet.stored(self.song).get('melody') or []
+        keep = [c for c in sheet_changes.stored(self.song).get('melody') or []
                 if not any(abs(c[0] - b['t']) < 0.3 * (b['end'] - b['t']) for b in times)]
         if notes is not None:
             keep += [[round(b['t'], 2), notes] for b in times]
@@ -368,7 +368,7 @@ class SheetPart:
         if any(bars[n]['edited'] for n in here):
             m.addAction('Use the recognised chords', lambda: self._sheet_set_chords(here, None))
         cell = self.sheet_win.view.cells[self.sheet_win.view.where[i]][1]
-        sung = leadsheet.sung_bar(self.sheet, cell)  # compact: the bar whose notes are written there
+        sung = singing.sung_bar(self.sheet, cell)  # compact: the bar whose notes are written there
         m.addAction('Change melody…' if bars[sung]['notes'] else 'Write a melody…', lambda: self._sheet_edit_melody(sung))
         if any(bars[n]['sung_edited'] for n in here):
             m.addAction('Use the recognised melody', lambda: self._sheet_set_melody(here, None))
@@ -410,7 +410,7 @@ class SheetPart:
         if sections_mod.stored(self.song) is not None:
             m.addAction('Reset to automatic sections', self._section_reset)
         m.addSeparator()
-        mine = leadsheet.stored(self.song)
+        mine = sheet_changes.stored(self.song)
         lines = list(mine.get('bar_lines') or [])
         length = (bars[i]['end'] - bars[i]['t']) / max(1, bars[i]['beats'])
         if bars[i]['beats'] > 1:

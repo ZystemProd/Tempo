@@ -45,7 +45,7 @@ def spelling(key):
 
 
 def signature(fifths):
-    """The sharps or flats at the start of a staff, for every letter from C. fifths: as leadsheet.key_signature()."""
+    """The sharps or flats at the start of a staff, for every letter from C. fifths: as chord_names.key_signature()."""
     out = [0] * 7
     for i in range(abs(fifths)):
         out[LETTERS.index(_ORDER[i] if fifths > 0 else _ORDER[-1 - i])] = 1 if fifths > 0 else -1
