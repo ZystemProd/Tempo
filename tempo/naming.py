@@ -7,7 +7,6 @@ title is sung, and which bars share their words or their harmony. It takes a fra
 run again whenever the lyrics change. Trained for Tempo, see assets/parts-LICENSE.txt.
 """
 import base64
-import difflib
 import os
 import re
 
@@ -39,6 +38,22 @@ def _words(text):
     return re.findall(r"[^\W_]+", re.sub(r"['’`]", '', text))
 
 
+def _matching(a, b):
+    """Words in the longest stretch two lines share, and in the longest ones before and after it. The same as
+    difflib.SequenceMatcher, which may be missing in the stand-alone app: a quick update cannot add it."""
+    best, i, j = 0, 0, 0
+    run = [0] * (len(b) + 1)
+    for x in range(len(a)):
+        run = [0] + [run[y] + 1 if a[x] == b[y] else 0 for y in range(len(b))]
+        longest = max(run)
+        if longest > best:
+            y = run.index(longest)
+            best, i, j = longest, x + 1 - longest, y - longest
+    if not best:
+        return 0
+    return best + _matching(a[:i], b[:j]) + _matching(a[i + best:], b[j + best:])
+
+
 def _same(a, b):
     """How alike two lines are, 0..1."""
     if a == b:
@@ -46,7 +61,7 @@ def _same(a, b):
     common = set(a) & set(b)
     if len(common) < 0.4 * max(len(set(a)), len(set(b))):
         return 0.0
-    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+    return 2.0 * _matching(a, b) / (len(a) + len(b))
 
 
 def lyric_features(lines, times, title=''):
