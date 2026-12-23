@@ -824,7 +824,8 @@ class SyncDialog(QDialog):
                       '• Google Drive: in the Drive app\'s settings choose “Mirror files”, or right-click the '
                       'Tempo Library folder and make it available offline, so songs open instantly.\n'
                       '• On your other computer, open Tempo, click Sync and choose the same folder.\n'
-                      '• If the same song is changed on two computers at once, the latest change is kept.')
+                      '• If the same song is changed on two computers at once, both changes are kept. If both changed the '
+                      'same thing, such as the lyrics, the latest is kept.')
         tips.setObjectName('soft')
         tips.setWordWrap(True)
         v.addWidget(tips)
@@ -1046,6 +1047,7 @@ class MainWindow(QMainWindow):
         self.main_audio = None
         self.stems = {}
         self.load_token = 0
+        self._pending = None  # (song, play it) while it loads
         self.loop_a = self.loop_b = None
         self.loop_on = False
         self.loop_count = 0
@@ -1495,6 +1497,7 @@ class MainWindow(QMainWindow):
         if not s:
             return
         self.ly_song = s['id']
+        self.ly_token += 1  # a search that is still going on was for another song
         self.ly_pick.hide()
         self.ly_query.setText(' '.join(x for x in (s['title'], s['artist']) if x))
         cached = s.get('lyrics') or ''
@@ -1518,6 +1521,7 @@ class MainWindow(QMainWindow):
         dur = s.get('duration')
         self.ly_token += 1
         tok = self.ly_token
+        self._ly_auto = not manual
         self.ly_status.setText('Searching for lyrics…')
 
         def work():
@@ -1546,21 +1550,26 @@ class MainWindow(QMainWindow):
                                                         fmt(r.get('duration') or 0), tag))
         self.ly_pick.setVisible(len(results) > 1)
         self.ly_pick.setCurrentIndex(0)
-        self._show_lyrics_result(0)
+        self._show_lyrics_result(0, auto=self._ly_auto)
 
-    def _show_lyrics_result(self, i):
+    def _show_lyrics_result(self, i, auto=False):
         if not (0 <= i < len(self.ly_results)):
+            return
+        now = self.lib.get(self.song['id']) if auto and self.song else None
+        if now and now['lyrics']:  # came in from another computer during the search
+            self.song = now
+            self._lyrics_for_song()
             return
         r = self.ly_results[i]
         rec = {k: r.get(k) for k in ('trackName', 'artistName', 'plainLyrics', 'syncedLyrics', 'instrumental')}
         rec['offset'] = 0.0
-        self._cache_lyrics(rec)
+        self._cache_lyrics(rec, auto)
         self._show_lyrics(*lyrics.parse(rec), rec)
 
-    def _cache_lyrics(self, rec):
+    def _cache_lyrics(self, rec, auto=False):
         if self.song:
             data = json.dumps(rec)
-            self.lib.update(self.song['id'], lyrics=data)
+            self.lib.update(self.song['id'], ('lyrics',) if auto else (), lyrics=data)
             self.song['lyrics'] = data
 
     def _show_lyrics(self, lines, synced, rec):
@@ -1820,6 +1829,8 @@ class MainWindow(QMainWindow):
                 if fresh:
                     self.song = fresh
                     self._update_title()
+                else:  # removed on another computer
+                    self._close_song()
             self._queue_analysis()
 
     # ---------- updates ----------
@@ -2381,7 +2392,7 @@ class MainWindow(QMainWindow):
             fields['bpm'] = res['bpm']
         if not (s['key'] or '').strip() and res.get('key'):
             fields['key'] = res['key']
-        self.lib.update(sid, **fields)
+        self.lib.update(sid, ('bpm', 'key'), **fields)
         if self.song and self.song['id'] == sid:
             self.song = self.lib.get(sid)
             self._apply_analysis()
@@ -2520,7 +2531,9 @@ class MainWindow(QMainWindow):
     def _rename_collection(self, cid, name):
         n, ok = QInputDialog.getText(self, 'Rename collection', 'Name', text=name)
         if ok and n.strip():
-            self.lib.rename_collection(cid, n)
+            if not self.lib.rename_collection(cid, n):
+                QMessageBox.information(self, 'Rename collection', 'You already have a collection called “%s”. '
+                                        'Choose another name.' % n.strip())
             self.refresh_sidebar()
 
     def _delete_collection(self, cid, name):
@@ -2556,6 +2569,9 @@ class MainWindow(QMainWindow):
                                    ' (files in the sync folder stay there, and Tempo won\'t add them again)'
                                    if self.sync else '')) == QMessageBox.Yes:
             self.lib.remove(ids)
+            loading = self._pending[0]['id'] if self._pending else None
+            if loading in ids or (loading is None and self.song and self.song['id'] in ids):
+                self._close_song()  # when another song is loading, that one takes its place
             self.refresh_sidebar()
             self.refresh()
 
@@ -2646,21 +2662,42 @@ class MainWindow(QMainWindow):
         self._pending = (s, autoplay)
         threading.Thread(target=work, daemon=True).start()
 
+    def _close_song(self):
+        """Back to an empty player: the open song is no longer in the library."""
+        self.player.pause()
+        self.load_token += 1
+        self.ly_token += 1
+        self.song = self.main_audio = self._pending = self.ly_song = None
+        self.stems, self.stems_loading = {}, False
+        self.player.load(np.zeros((0, 2), dtype=np.float32))
+        self.player.set_beats([])
+        self.wave.set_data(None, 0.0)
+        self.set_loop(None, None, False)
+        self.title_lbl.setText('No song loaded')
+        self.sub_lbl.setText('Double-click a song to open it.')
+        self.stems_badge.hide()
+        self.ly_query.clear()
+        self.ly_pick.hide()
+        self._show_lyrics([], False, None)  # also empties the sections and the lead sheet
+        self._build_stems_ui()
+        self._update_player_ui()
+
     def _on_load_failed(self, tok, msg):
         if tok == self.load_token:
+            self._pending = None
             self.sub_lbl.setText('Could not open this file: ' + msg)
 
     def _on_loaded(self, tok, a, stems, peaks):
         if tok != self.load_token:
             return
-        s, autoplay = self._pending
+        (s, autoplay), self._pending = self._pending, None
         self.song = s
         self.main_audio = a
         self.stems = stems
         self.stems_loading = bool(stem_names(s)) and not stems
         self.player.load(a, stems)
         if s['duration'] is None or abs((s['duration'] or 0) - len(a) / self.player.sr) > 1:
-            self.lib.update(s['id'], duration=len(a) / self.player.sr)
+            self.lib.update(s['id'], ('duration',), duration=len(a) / self.player.sr)
         self.wave.set_data(peaks, self.player.duration)
         if not getattr(self, '_keep_settings', False):
             self.set_speed(1.0)

@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import time
+from contextlib import contextmanager
 
 from .audio import AUDIO_EXTS, is_audio, read_tags
 from .sync import SONG_FIELDS, new_uid
@@ -35,10 +36,34 @@ CREATE TABLE IF NOT EXISTS collection_songs(
   collection_id INTEGER, song_id INTEGER, pos REAL,
   PRIMARY KEY(collection_id, song_id)
 );
+CREATE TABLE IF NOT EXISTS last_removed(
+  one INTEGER PRIMARY KEY, id INTEGER  -- highest id of a removed song: ids are never used again
+);
+CREATE TRIGGER IF NOT EXISTS keep_last_removed AFTER DELETE ON songs BEGIN
+  INSERT OR REPLACE INTO last_removed VALUES(1, max(old.id, coalesce((SELECT id FROM last_removed), 0)));
+END;
 """
 
 EDITABLE = {'title', 'artist', 'album', 'duration', 'favorite', 'bpm', 'key', 'tags', 'notes',
             'speed', 'semis', 'loops', 'stems', 'lyrics', 'analysis', 'sections', 'leadsheet', 'last_played', 'play_count', 'path'}
+
+
+def field_times(row):
+    """When each field of a song (a row of the library or a record from the sync folder) last changed:
+    {field: time, '': time of the fields that are not named}."""
+    d = row['changed'] if 'changed' in row.keys() else None
+    if isinstance(d, str):
+        try:
+            d = json.loads(d or '{}')
+        except ValueError:
+            d = None
+    if d and isinstance(d, dict):
+        return d
+    return {'': row['modified'] if 'modified' in row.keys() and row['modified'] else 0}  # from an older Tempo
+
+
+def time_of(times, field):
+    return times.get(field, times.get('', 0))
 
 
 class Library:
@@ -50,7 +75,7 @@ class Library:
         cols = {r[1] for r in self.db.execute('PRAGMA table_info(songs)')}
         for col, decl in (('lyrics', "TEXT DEFAULT ''"), ('analysis', "TEXT DEFAULT ''"),
                           ('uid', 'TEXT'), ('modified', 'REAL DEFAULT 0'), ('sections', "TEXT DEFAULT ''"),
-                          ('leadsheet', "TEXT DEFAULT ''")):
+                          ('leadsheet', "TEXT DEFAULT ''"), ('changed', "TEXT DEFAULT ''")):
             if col not in cols:
                 self.db.execute('ALTER TABLE songs ADD COLUMN %s %s' % (col, decl))
         ccols = {r[1] for r in self.db.execute('PRAGMA table_info(collections)')}
@@ -63,15 +88,32 @@ class Library:
         self.db.commit()
         self.sync = sync
 
+    @contextmanager
+    def _writing(self):
+        """Read and change the library as one step: other threads wait, and an error undoes all of it."""
+        if not self.db.in_transaction:
+            self.db.execute('BEGIN IMMEDIATE')
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _new_id(self):
+        return self.db.execute('SELECT 1 + max(coalesce((SELECT max(id) FROM songs), 0), '
+                               'coalesce((SELECT id FROM last_removed), 0))').fetchone()[0]
+
     # ---------- sync helpers ----------
     def _export_song(self, sid):
         if self.sync:
-            row = self.get(sid)
-            if row:
-                try:
-                    self.sync.write_song(row)
-                except OSError:
-                    pass
+            with self.sync.writing:  # so that another thread can't write an older version after this one
+                row = self.get(sid)
+                if row:
+                    try:
+                        self.sync.write_song(dict(row, changed=field_times(row)))
+                    except OSError:
+                        pass
 
     def _export_collection(self, cid):
         if not self.sync:
@@ -105,16 +147,21 @@ class Library:
         row = self.db.execute('SELECT id FROM songs WHERE path=?', (path,)).fetchone()
         if row:
             return row['id']
-        if self.sync and self.sync.rel(path):
-            self.db.execute('DELETE FROM ignored WHERE rel=?', (self.sync.rel(path),))
         t = read_tags(path)
         now = time.time()
-        cur = self.db.execute('INSERT INTO songs(path,title,artist,album,duration,added,uid,modified) '
-                              'VALUES(?,?,?,?,?,?,?,?)',
-                              (path, t['title'], t['artist'], t['album'], t['duration'], now, new_uid(), now))
-        self.db.commit()
-        self._export_song(cur.lastrowid)
-        return cur.lastrowid
+        with self._writing():
+            if self.sync and self.sync.rel(path):
+                self.db.execute('DELETE FROM ignored WHERE rel=?', (self.sync.rel(path),))
+            row = self.db.execute('SELECT id FROM songs WHERE path=?', (path,)).fetchone()
+            if row:  # added by another thread in the meantime
+                return row['id']
+            sid = self._new_id()
+            self.db.execute('INSERT INTO songs(id,path,title,artist,album,duration,added,uid,modified,changed) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            (sid, path, t['title'], t['artist'], t['album'], t['duration'], now, new_uid(), now,
+                             json.dumps({'': now})))
+        self._export_song(sid)
+        return sid
 
     def add_paths(self, paths, progress=None):
         """Add files and folders (folders are scanned recursively). Returns list of song ids.
@@ -143,21 +190,25 @@ class Library:
         r = self.db.execute('SELECT * FROM songs WHERE id=?', (sid,)).fetchone()
         return dict(r) if r else None
 
-    def update(self, sid, **fields):
-        fields = {k: v for k, v in fields.items() if k in EDITABLE}
-        if not fields:
-            return
-        fields['modified'] = time.time()
-        cols = ', '.join('%s=?' % k for k in fields)
-        self.db.execute('UPDATE songs SET %s WHERE id=?' % cols, list(fields.values()) + [sid])
-        self.db.commit()
+    def update(self, sid, auto=(), **fields):
+        """auto: the names of fields Tempo filled in by itself. Between computers these give way to
+        what the user typed."""
+        with self._writing():
+            row = self.get(sid)
+            fields = {k: v for k, v in fields.items() if k in EDITABLE and row and row[k] != v}
+            if not fields:
+                return
+            now, times = time.time(), field_times(row)
+            times.update({k: time_of(times, k) + 0.001 if k in auto else now for k in fields if k in SONG_FIELDS})
+            fields.update(modified=now, changed=json.dumps(times))
+            cols = ', '.join('%s=?' % k for k in fields)
+            self.db.execute('UPDATE songs SET %s WHERE id=?' % cols, list(fields.values()) + [sid])
         self._export_song(sid)
 
     def mark_played(self, sid):
-        self.db.execute('UPDATE songs SET last_played=?, play_count=play_count+1, modified=? WHERE id=?',
-                        (time.time(), time.time(), sid))
-        self.db.commit()
-        self._export_song(sid)
+        row = self.get(sid)
+        if row:
+            self.update(sid, last_played=time.time(), play_count=(row['play_count'] or 0) + 1)
 
     def remove(self, sids):
         touched = set()
@@ -248,8 +299,14 @@ class Library:
         return cid
 
     def rename_collection(self, cid, name):
-        self.db.execute('UPDATE collections SET name=? WHERE id=?', (name.strip(), cid))
+        """Returns False when another collection already has this name."""
+        name = name.strip()
+        if self._free_name(name, cid) != name:
+            return False
+        with self._writing():
+            self.db.execute('UPDATE collections SET name=? WHERE id=?', (name, cid))
         self._touch_collection(cid)
+        return True
 
     def delete_collection(self, cid):
         c = self.db.execute('SELECT uid FROM collections WHERE id=?', (cid,)).fetchone()
@@ -286,54 +343,16 @@ class Library:
 
     # ---------- sync: merging changes from other computers ----------
     def apply_remote(self, songs, collections):
-        """Merge records read from the sync folder. Newest change wins. Returns the number of changes."""
+        """Merge records read from the sync folder. The newest change of every field wins, so playing a song
+        here never undoes a correction made on another computer. Returns the number of changes."""
         sync = self.sync
         n = 0
         for rec in songs:
-            uid, mod = rec['uid'], rec.get('modified') or 0
-            row = self.db.execute('SELECT * FROM songs WHERE uid=?', (uid,)).fetchone()
-            if rec.get('deleted'):
-                if rec.get('rel_path'):
-                    self.db.execute('INSERT OR IGNORE INTO ignored VALUES(?)', (rec['rel_path'],))
-                if row and (row['modified'] or 0) <= mod:
-                    self.db.execute('DELETE FROM collection_songs WHERE song_id=?', (row['id'],))
-                    self.db.execute('DELETE FROM songs WHERE id=?', (row['id'],))
-                    n += 1
-                continue
-            path = sync.abs(rec['rel_path']) if rec.get('rel_path') else rec.get('abs_path')
-            if not path:
-                continue
-            if row is None:
-                same = self.db.execute('SELECT * FROM songs WHERE path=?', (path,)).fetchone()
-                if same:  # the same file was added on both computers: keep one identity
-                    self.db.execute('UPDATE songs SET uid=? WHERE id=?', (uid, same['id']))
-                    row = self.db.execute('SELECT * FROM songs WHERE id=?', (same['id'],)).fetchone()
-                else:
-                    vals = {k: rec.get(k) for k in SONG_FIELDS}
-                    vals.update(path=path, uid=uid, modified=mod)
-                    vals['play_count'] = vals['play_count'] or 0
-                    vals['favorite'] = vals['favorite'] or 0
-                    cols = ', '.join(vals)
-                    self.db.execute('INSERT INTO songs(%s) VALUES(%s)' % (cols, ','.join('?' * len(vals))),
-                                    list(vals.values()))
-                    n += 1
-                    continue
-            if (row['modified'] or 0) >= mod:
-                if (row['modified'] or 0) > mod:
-                    self._export_song(row['id'])  # ours is newer: make sure the folder has it
-                continue
-            # Tempo 1.9 and older write no 'leadsheet': keep ours then
-            vals = {k: rec.get(k) for k in SONG_FIELDS if k in rec or k != 'leadsheet'}
-            vals['play_count'] = vals['play_count'] or 0
-            vals['favorite'] = vals['favorite'] or 0
-            other = self.db.execute('SELECT id FROM songs WHERE path=? AND id<>?', (path, row['id'])).fetchone()
-            if not other:
-                vals['path'] = path
-            vals['modified'] = mod
-            self.db.execute('UPDATE songs SET %s WHERE id=?' % ', '.join('%s=?' % k for k in vals),
-                            list(vals.values()) + [row['id']])
-            n += 1
-        self.db.commit()
+            with self._writing():
+                changed, export = self._merge_song(rec)
+            n += changed
+            if export:  # not while the library is locked: the sync folder can be slow
+                self._export_song(export)
         for rec in collections:
             uid, mod = rec['uid'], rec.get('modified') or 0
             row = self.db.execute('SELECT * FROM collections WHERE uid=?', (uid,)).fetchone()
@@ -381,6 +400,64 @@ class Library:
             n += 1
         self.db.commit()
         return n
+
+    def _merge_song(self, rec):
+        """Merge one song record, field by field. Returns (whether something changed here, the id of the song
+        when the folder lacks something this computer has, else None)."""
+        uid, mod = rec['uid'], rec.get('modified') or 0
+        row = self.db.execute('SELECT * FROM songs WHERE uid=?', (uid,)).fetchone()
+        if rec.get('deleted'):
+            if rec.get('rel_path'):
+                self.db.execute('INSERT OR IGNORE INTO ignored VALUES(?)', (rec['rel_path'],))
+            if row and (row['modified'] or 0) <= mod:
+                self.db.execute('DELETE FROM collection_songs WHERE song_id=?', (row['id'],))
+                self.db.execute('DELETE FROM songs WHERE id=?', (row['id'],))
+                return True, None
+            return False, None
+        path = self.sync.abs(rec['rel_path']) if rec.get('rel_path') else rec.get('abs_path')
+        if not path:
+            return False, None
+        same = None
+        if row is None:
+            same = self.db.execute('SELECT * FROM songs WHERE path=?', (path,)).fetchone()
+            if not same:
+                vals = {k: rec.get(k) for k in SONG_FIELDS}
+                vals.update(id=self._new_id(), path=path, uid=uid, modified=mod, changed=json.dumps(field_times(rec)))
+                vals['play_count'] = vals['play_count'] or 0
+                vals['favorite'] = vals['favorite'] or 0
+                self.db.execute('INSERT INTO songs(%s) VALUES(%s)' % (', '.join(vals), ','.join('?' * len(vals))),
+                                list(vals.values()))
+                return True, None
+            # the same file was added on both computers: keep one identity
+            self.db.execute('UPDATE songs SET uid=? WHERE id=?', (uid, same['id']))
+            row = same
+        mine, theirs = field_times(row), field_times(rec)
+        vals, times, ours = {}, {}, False
+        for k in SONG_FIELDS:
+            here, there = time_of(mine, k), time_of(theirs, k)
+            if k not in rec:  # an older Tempo doesn't know this field: keep ours
+                there = -1
+            elif same and bool(row[k]) != bool(rec[k]):  # first meeting: something wins over nothing
+                here, there = (max(here, there), -1) if row[k] else (-1, max(here, there))
+            times[k] = max(here, there)
+            if there > here:
+                vals[k] = rec[k]
+            elif here > there and k in rec:
+                ours = True
+        for k in ('play_count', 'favorite'):
+            if k in vals:
+                vals[k] = vals[k] or 0
+        old = row['modified'] or 0
+        if mod > old and path != row['path'] and not self.db.execute(
+                'SELECT id FROM songs WHERE path=? AND id<>?', (path, row['id'])).fetchone():
+            vals['path'] = path
+        if not vals and not ours and mod == old:
+            return False, None
+        # a merge is a new change, so that Tempo 1.15 and older, which compare whole songs, take it too
+        new = max(mod, old) + (0.001 if ours else 0)
+        self.db.execute('UPDATE songs SET %s WHERE id=?' % ', '.join('%s=?' % k for k in [*vals, 'modified', 'changed']),
+                        [*vals.values(), new, json.dumps(times), row['id']])
+        return bool(vals), row['id'] if ours else None
 
     def scan_new(self, settle=5.0):
         """Add audio files that appeared in the sync folder's Songs/ (dropped in with Explorer or Finder).

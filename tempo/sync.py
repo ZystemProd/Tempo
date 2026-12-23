@@ -8,7 +8,8 @@ Layout of the sync folder ("Tempo Library"):
     data/collections/<uid>.json  one file per collection: name and song order
 
 One small file per item means two computers editing different songs never touch the same
-file. For the same item, the newest change wins ("modified" timestamp). Deleting leaves a
+file. For the same song, the newest change of every field wins ("changed": {field: time}); for the
+same collection, the newest version ("modified"). Deleting leaves a
 small marker file ({"deleted": true}) so the deletion reaches the other computers too.
 Files are written atomically (temporary name, then rename) so a sync app never sees half a file.
 """
@@ -46,6 +47,7 @@ class SyncFolder:
             os.makedirs(d, exist_ok=True)
         self._seen = {}
         self._lock = threading.Lock()
+        self.writing = threading.RLock()  # held from reading a song in the library until its file is written
 
     # ---------- paths ----------
     def rel(self, path):
@@ -69,7 +71,7 @@ class SyncFolder:
 
     # ---------- writing ----------
     def _write(self, folder, uid, data):
-        tmp = os.path.join(folder, '.%s.%s.tmp' % (uid, os.getpid()))
+        tmp = os.path.join(folder, '.%s.%s-%s.tmp' % (uid, os.getpid(), threading.get_ident()))
         dst = os.path.join(folder, uid + '.json')
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
@@ -84,7 +86,7 @@ class SyncFolder:
         rec = {k: row.get(k) for k in SONG_FIELDS}
         rel = self.rel(row['path'])
         rec.update(uid=row['uid'], modified=row.get('modified') or 0, rel_path=rel,
-                   abs_path=None if rel else row['path'], deleted=False)
+                   abs_path=None if rel else row['path'], deleted=False, changed=row.get('changed'))
         self._write(self.data_songs, row['uid'], rec)
 
     def delete_song(self, uid, modified, rel_path=None):
