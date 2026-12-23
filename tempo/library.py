@@ -3,6 +3,7 @@
 With a SyncFolder attached, every change is also written to the sync folder, and
 apply_remote() merges changes made on other computers (see sync.py).
 """
+import errno
 import json
 import os
 import shutil
@@ -66,6 +67,22 @@ def time_of(times, field):
     return times.get(field, times.get('', 0))
 
 
+NUMBERS = {'modified', 'duration', 'favorite', 'bpm', 'added', 'last_played', 'play_count'}
+
+
+def check_record(rec):
+    """Raise ValueError when a record from the sync folder is damaged: it would also damage the library."""
+    times = rec.get('changed')
+    values = [(rec.get(k), (int, float) if k in NUMBERS else str)
+              for k in ('uid', 'modified', 'name', 'rel_path', 'abs_path', *SONG_FIELDS)]
+    values += [(times, dict), (rec.get('songs'), list)]
+    values += [(t, (int, float)) for t in (times.values() if isinstance(times, dict) else ())]
+    values += [(u, str) for u in (rec.get('songs') or ())]
+    for value, kind in values:
+        if value is not None and not isinstance(value, kind):
+            raise ValueError('damaged record')
+
+
 class Library:
     def __init__(self, db_path, sync=None):
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
@@ -87,6 +104,7 @@ class Library:
                 self.db.execute('UPDATE %s SET uid=? WHERE id=?' % table, (new_uid(), rid))
         self.db.commit()
         self.sync = sync
+        self.damaged = 0  # see apply_remote()
 
     @contextmanager
     def _writing(self):
@@ -164,13 +182,14 @@ class Library:
         return sid
 
     def add_paths(self, paths, progress=None):
-        """Add files and folders (folders are scanned recursively). Returns list of song ids.
+        """Add files and folders (folders are scanned recursively). Returns (list of song ids, what could not be
+        added as a list of (name, error)).
         With sync on, files from outside the sync folder are copied into it (keeping folder names)."""
-        files = []
+        files, failed = [], []
         for p in paths:
             if os.path.isdir(p):
                 base = os.path.dirname(os.path.abspath(p))
-                for root, dirs, names in os.walk(p):
+                for root, dirs, names in os.walk(p, onerror=lambda e: failed.append((e.filename, e))):
                     dirs[:] = [d for d in dirs if not d.startswith('.')]
                     sub = os.path.relpath(root, base)
                     files += [(os.path.join(root, n), sub) for n in sorted(names)
@@ -179,12 +198,19 @@ class Library:
                 files.append((p, ''))
         ids = []
         for i, (f, sub) in enumerate(files):
-            sid = self.add_file(f, sub)
-            if sid:
+            try:
+                sid = self.add_file(f, sub)
+                if not sid:
+                    raise FileNotFoundError(errno.ENOENT, 'the file was not found')
                 ids.append(sid)
+            except OSError as e:  # the others can still be added
+                failed.append((f, e))
+            except sqlite3.Error as e:  # the library itself: the others would fail too
+                failed += [(rest, e) for rest, _ in files[i:]]
+                break
             if progress:
                 progress(i + 1, len(files))
-        return ids
+        return ids, failed
 
     def get(self, sid):
         r = self.db.execute('SELECT * FROM songs WHERE id=?', (sid,)).fetchone()
@@ -344,62 +370,70 @@ class Library:
     # ---------- sync: merging changes from other computers ----------
     def apply_remote(self, songs, collections):
         """Merge records read from the sync folder. The newest change of every field wins, so playing a song
-        here never undoes a correction made on another computer. Returns the number of changes."""
-        sync = self.sync
-        n = 0
-        for rec in songs:
-            with self._writing():
-                changed, export = self._merge_song(rec)
-            n += changed
-            if export:  # not while the library is locked: the sync folder can be slow
-                self._export_song(export)
-        for rec in collections:
-            uid, mod = rec['uid'], rec.get('modified') or 0
-            row = self.db.execute('SELECT * FROM collections WHERE uid=?', (uid,)).fetchone()
-            if rec.get('deleted'):
-                if row and (row['modified'] or 0) <= mod:
-                    self.db.execute('DELETE FROM collection_songs WHERE collection_id=?', (row['id'],))
-                    self.db.execute('DELETE FROM collections WHERE id=?', (row['id'],))
-                    n += 1
-                continue
-            name = (rec.get('name') or 'Collection').strip()
-            if row is None:
-                same = self.db.execute('SELECT * FROM collections WHERE name=?', (name,)).fetchone()
-                if same:  # same name made on both computers: merge into one
-                    self.db.execute('UPDATE collections SET uid=? WHERE id=?', (uid, same['id']))
-                    row = self.db.execute('SELECT * FROM collections WHERE id=?', (same['id'],)).fetchone()
-                    mine = [r[0] for r in self.db.execute(
-                        'SELECT s.uid FROM collection_songs cs JOIN songs s ON s.id=cs.song_id '
-                        'WHERE cs.collection_id=? ORDER BY cs.pos', (row['id'],))]
-                    rec = dict(rec, songs=list(rec.get('songs') or []) + [u for u in mine if u not in (rec.get('songs') or [])])
-                    mod = max(mod, row['modified'] or 0) + 0.001  # the merge is a new change
-                else:
-                    self.db.execute('INSERT INTO collections(name, created, uid, modified) VALUES(?,?,?,?)',
-                                    (self._free_name(name), time.time(), uid, mod))
-                    row = self.db.execute('SELECT * FROM collections WHERE uid=?', (uid,)).fetchone()
-            elif (row['modified'] or 0) > mod:  # ours is newer (equal: apply again, e.g. a song arrived late)
-                self._export_collection(row['id'])
-                continue
-            cid = row['id']
-            if row['name'] != name:
-                self.db.execute('UPDATE collections SET name=? WHERE id=?', (self._free_name(name, cid), cid))
-            self.db.execute('DELETE FROM collection_songs WHERE collection_id=?', (cid,))
-            missing = False
-            for pos, su in enumerate(rec.get('songs') or []):
-                srow = self.db.execute('SELECT id FROM songs WHERE uid=?', (su,)).fetchone()
-                if srow:
-                    self.db.execute('INSERT OR IGNORE INTO collection_songs VALUES(?,?,?)', (cid, srow['id'], pos))
-                else:
-                    missing = True
-            self.db.execute('UPDATE collections SET modified=? WHERE id=?', (mod, cid))
-            self.db.commit()
-            if missing:  # a song has not arrived yet: read this collection again next time
-                sync.forget_collection(uid)
-            if mod > (rec.get('modified') or 0):
-                self._export_collection(cid)
-            n += 1
-        self.db.commit()
+        here never undoes a correction made on another computer. Returns the number of changes.
+        Damaged records are left out until their file changes; their number is in self.damaged."""
+        n = self.damaged = 0
+        try:
+            for recs, merge, export in ((songs, self._merge_song, self._export_song),
+                                        (collections, self._merge_collection, self._export_collection)):
+                for rec in recs:
+                    try:
+                        check_record(rec)
+                        with self._writing():
+                            changed, ours = merge(rec)
+                    except (sqlite3.OperationalError, OSError):
+                        raise
+                    except Exception:  # the others must still get through
+                        self.damaged += 1
+                        continue
+                    n += changed
+                    if ours:  # not while the library is locked: the sync folder can be slow
+                        export(ours)
+        except Exception:  # the library is busy or the disk is full: read everything again next time
+            self.sync.forget_all()
+            raise
         return n
+
+    def _merge_collection(self, rec):
+        """Merge one collection record. Returns (whether something changed here, the id of the collection when this
+        computer has a newer version, else None)."""
+        uid, mod = rec['uid'], rec.get('modified') or 0
+        row = self.db.execute('SELECT * FROM collections WHERE uid=?', (uid,)).fetchone()
+        if rec.get('deleted'):
+            if row and (row['modified'] or 0) <= mod:
+                self.db.execute('DELETE FROM collection_songs WHERE collection_id=?', (row['id'],))
+                self.db.execute('DELETE FROM collections WHERE id=?', (row['id'],))
+                return True, None
+            return False, None
+        name = (rec.get('name') or 'Collection').strip()
+        if row is None:
+            same = self.db.execute('SELECT * FROM collections WHERE name=?', (name,)).fetchone()
+            if same:  # same name made on both computers: merge into one
+                self.db.execute('UPDATE collections SET uid=? WHERE id=?', (uid, same['id']))
+                row = self.db.execute('SELECT * FROM collections WHERE id=?', (same['id'],)).fetchone()
+                mine = [r[0] for r in self.db.execute(
+                    'SELECT s.uid FROM collection_songs cs JOIN songs s ON s.id=cs.song_id '
+                    'WHERE cs.collection_id=? ORDER BY cs.pos', (row['id'],))]
+                rec = dict(rec, songs=list(rec.get('songs') or []) + [u for u in mine if u not in (rec.get('songs') or [])])
+                mod = max(mod, row['modified'] or 0) + 0.001  # the merge is a new change
+            else:
+                self.db.execute('INSERT INTO collections(name, created, uid, modified) VALUES(?,?,?,?)',
+                                (self._free_name(name), time.time(), uid, mod))
+                row = self.db.execute('SELECT * FROM collections WHERE uid=?', (uid,)).fetchone()
+        elif (row['modified'] or 0) > mod:  # ours is newer (equal: apply again, e.g. a song arrived late)
+            return False, row['id']
+        cid = row['id']
+        if row['name'] != name:
+            self.db.execute('UPDATE collections SET name=? WHERE id=?', (self._free_name(name, cid), cid))
+        self.db.execute('DELETE FROM collection_songs WHERE collection_id=?', (cid,))
+        for pos, su in enumerate(rec.get('songs') or []):
+            srow = self.db.execute('SELECT id FROM songs WHERE uid=?', (su,)).fetchone()
+            if srow:
+                self.db.execute('INSERT OR IGNORE INTO collection_songs VALUES(?,?,?)', (cid, srow['id'], pos))
+            else:  # a song has not arrived yet: read this collection again next time
+                self.sync.forget_collection(uid)
+        self.db.execute('UPDATE collections SET modified=? WHERE id=?', (mod, cid))
+        return True, cid if mod > (rec.get('modified') or 0) else None
 
     def _merge_song(self, rec):
         """Merge one song record, field by field. Returns (whether something changed here, the id of the song
@@ -483,8 +517,10 @@ class Library:
                         continue  # still being copied or downloaded
                 except OSError:
                     continue
-                if self.add_file(path):
-                    added += 1
+                try:
+                    added += bool(self.add_file(path))
+                except OSError:
+                    continue  # can't be read now: try again next time
         return added
 
     def _free_name(self, name, cid=None):

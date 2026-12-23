@@ -1,8 +1,10 @@
 """Checks that work is never lost or mixed up: syncing between two computers, lyrics, removed songs and
 collections. Part of check.py; also runs on its own. No sound card or screen needed."""
+import errno
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -96,6 +98,56 @@ a.lib.remove([a.song(uid)['id']])
 a.upload(b)
 b.read()
 assert a.song(uid) is None and b.song(uid) is None
+
+# a damaged file from the other computer doesn't hold up the rest, and is read again once it is whole
+a, b, _ = pair(5)
+uids = [a.lib.get(a.lib.add_file(wav('Part %d' % i)))['uid'] for i in range(3)]
+cols = [a.lib.create_collection(name) for name in ('Mon', 'Tue')]
+for cid in cols:
+    a.lib.add_to_collection(cid, [a.song(u)['id'] for u in uids])
+a.upload(b)
+songs, lists = b.lib.sync.changed()
+whole = sorted((r for r in songs if r['uid'] in uids), key=lambda r: uids.index(r['uid']))
+for damage in ({'title': {'x': 1}}, {'modified': 'soon'}, {'rel_path': 5}, {'changed': {'title': 'x'}}, {'uid': ['x']}):
+    assert b.lib.apply_remote([dict(whole[0], **damage)], [dict(lists[0], songs=5)]) == 0 and b.lib.damaged == 2, damage
+    assert b.song(uids[0]) is None and not b.lib.db.in_transaction
+assert b.lib.apply_remote([dict(whole[0], title=[]), *whole[1:]], [dict(lists[0], name=1), lists[1]]) == 3
+assert [b.song(u) is not None for u in uids] == [False, True, True] and len(b.lib.collections()) == 1
+assert b.lib.apply_remote(whole[:1], lists) == 3 and b.lib.damaged == 0
+assert len(b.lib.collections()) == 2 and len(b.lib.songs('collection:%d' % b.lib.collections()[0]['id'])) == 3
+
+# while the library can't be written, nothing counts as read
+a.lib.update(a.song(uids[0])['id'], title='Later')
+a.upload(b)
+busy = sqlite3.connect(os.path.join(WORK, 'windows5', 'library.sqlite'))
+busy.execute('BEGIN IMMEDIATE')
+b.lib.db.execute('PRAGMA busy_timeout=50')
+try:
+    b.read()
+    raise SystemExit('changed a library that was locked')
+except sqlite3.OperationalError:
+    busy.rollback()
+b.read()
+assert b.song(uids[0])['title'] == 'Later'
+
+# songs that can't be added: the others are, nothing half copied stays, and the reasons come back
+real = shutil.copy2
+
+
+def full(src, dst, **k):
+    if 'Bad' in src:
+        with open(dst, 'wb') as f:
+            f.write(b'half')
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    return real(src, dst, **k)
+
+
+shutil.copy2 = full
+ids, failed = a.lib.add_paths([wav('Bad'), wav('Good'), os.path.join(WORK, 'gone.wav')])
+shutil.copy2 = real
+assert len(ids) == 1 and [os.path.basename(p) for p, _ in failed] == ['Bad.wav', 'gone.wav'], failed
+assert sorted(n for n in os.listdir(a.lib.sync.songs_dir) if 'Bad' in n or n.startswith('.')) == []
+assert len(a.lib.add_paths([wav('Bad')])[0]) == 1  # once there is room again
 
 # files from Tempo 1.15 and older have no times for every field
 a, b, uid = pair(4)
@@ -234,6 +286,21 @@ a, b = w.lib.create_collection('A'), w.lib.create_collection('B')
 tapp.QInputDialog.getText = staticmethod(lambda *x, **k: ('A', True))
 w._rename_collection(b, 'B')
 assert len(told) == 1 and w.lib.add_file(wav('After'))
+
+# the window says so when songs can't be added, whatever goes wrong
+warned = []
+QMessageBox.warning = staticmethod(lambda *x, **k: warned.append(x[2]))
+w._add_paths([wav('Here'), os.path.join(WORK, 'not there.wav')])
+until(lambda: warned)
+assert 'not there.wav' in warned[0] and 'Here' not in warned[0], warned
+assert 'Here' in [s['title'] for s in w.lib.songs()]
+Library.add_paths = lambda *x: 1 / 0
+w._add_paths([wav('Broken')])
+until(lambda: len(warned) == 2)
+assert 'division' in warned[1], warned
+w._sync_busy = True
+w._on_synced(0, 2, '')
+assert '2 files' in w.statusBar().currentMessage() and not w._sync_busy
 w.close()
 shutil.rmtree(WORK, ignore_errors=True)
 print('lyrics, removed songs and collections: all right')

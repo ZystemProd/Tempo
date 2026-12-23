@@ -138,19 +138,22 @@ class SyncPart:
                 lib = Library(db, sync)
                 n = lib.apply_remote(*sync.changed())
                 n += lib.scan_new()
-                self.bus.synced.emit(n, '')
+                self.bus.synced.emit(n, lib.damaged, '')
             except Exception as e:
-                self.bus.synced.emit(0, str(e) or type(e).__name__)
+                self.bus.synced.emit(0, 0, str(e) or type(e).__name__)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_synced(self, n, err):
+    def _on_synced(self, n, damaged, err):
         self._sync_busy = False
         if err:
             self.statusBar().showMessage('Sync problem: ' + err, 5000)
             return
         self._last_sync = time.time()
         self._update_sync_btn()
+        if damaged:
+            self.status('%s in the sync folder can\'t be read. Everything else is in sync.'
+                        % ('1 file' if damaged == 1 else '%d files' % damaged))
         if n:
             self.refresh_sidebar()
             self.refresh()

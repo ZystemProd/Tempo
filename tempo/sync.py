@@ -134,6 +134,11 @@ class SyncFolder:
         with self._lock:
             self._seen.pop(os.path.join(self.data_cols, uid + '.json'), None)
 
+    def forget_all(self):
+        """Read every record again next time."""
+        with self._lock:
+            self._seen.clear()
+
     # ---------- copying files in ----------
     def copy_in(self, path, sub=''):
         """Copy an audio file into Songs/ (keeping a sub-folder if given). Returns the new path.
@@ -152,5 +157,14 @@ class SyncFolder:
                 pass
             dst = os.path.join(dest_dir, '%s (%d)%s' % (base, n, ext))
             n += 1
-        shutil.copy2(path, dst)
+        tmp = os.path.join(dest_dir, '.%s-%s.tmp' % (os.getpid(), threading.get_ident()))
+        try:
+            shutil.copy2(path, tmp)
+            os.replace(tmp, dst)
+        except BaseException:  # no half songs: they would be added to the library on every computer
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         return dst
