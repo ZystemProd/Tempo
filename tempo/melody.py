@@ -291,7 +291,8 @@ def segment(pitch, sure, new, tune, fit, beat, more=0.0):
 
 # ---------------------------------------------------------------- the words
 def _with_words(find, frames, lines):
-    """find(more) -> notes. lines: [(seconds, text), ...]. Listen harder in the lines with clearly too few notes."""
+    """find(more) -> notes. lines: [(seconds, text), ...]. Listen harder in the lines with too few notes for
+    the words: with one note missing, every later word of the line ends up under the wrong note."""
     more = np.zeros(frames)
     lang = words.language(' '.join(text for _, text in lines))
     times = [t for t, _ in lines] + [frames * STEP]
@@ -300,7 +301,7 @@ def _with_words(find, frames, lines):
     notes = find(more)
     for _ in range(4):
         at = np.array([a * STEP for a, _, _ in notes])
-        short = [(a, b) for a, b, n in todo if ((at >= a) & (at < b)).sum() < 0.9 * n]
+        short = [(a, b) for a, b, n in todo if ((at >= a) & (at < b)).sum() < n]
         if not short:
             break
         for a, b in short:
