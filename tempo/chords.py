@@ -6,8 +6,9 @@ convolutional network and a bidirectional LSTM that read a constant-Q spectrogra
 moment, how likely each triad, bass note and extension is. A second, smaller network gives its opinion
 on major and minor chords: a transformer from "A Bi-Directional Transformer for Musical Chord
 Recognition" (Park et al., ISMIR 2019; MIT licence, see assets/chords2-LICENSE.txt). They make
-different mistakes. Together they are turned into chords by a search that allows changes on beats only,
-most easily at the start of a bar.
+different mistakes. The last layers of both were trained further for Tempo, on made-up songs with many
+chords over another bass note such as C/G (see the licence files). Together they are turned into chords
+by a search that allows changes on beats only, most easily at the start of a bar.
 
 recognize() returns [[seconds, 'A:min7/b3' style label or 'N'], ...], one entry per chord change.
 """

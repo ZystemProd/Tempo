@@ -25,8 +25,8 @@ from . import progress
 from . import sections as sections_mod
 from . import words as words_mod
 
-VERSION = 6
-# Below this certainty (see chords.certainty) a chord gets a dotted line. On eight real songs that was 1 in 12
+VERSION = 7
+# Below this certainty (see chords.certainty) a chord gets a dotted line. On seven real songs that was 1 in 12
 # chords; almost half of those were wrong, and they were half of all the wrong ones.
 SURE = 0.5
 METERS = (2, 3, 4, 5, 6, 7, 8)
