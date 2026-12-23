@@ -762,26 +762,26 @@ class _Writer:
     def jumps(self, blocks, secs, m):
         """Ways to play the bars from section m on by jumping back into blocks. The bars played after the jump follow
         the written ones; repeats are not taken again unless that is what the song does ('with repeats').
-    A jump is harder to read than a repeat, so it has to save more: least of all right where it would leave again."""
+        The chords decide, not the names of the sections: those are guesses, and often wrong.
+        A jump is harder to read than a repeat, so it has to save more: least of all right where it would leave again."""
         begin, n = secs[m]['a'], secs[-1]['b']
         section = {i: s for s in secs[m:] for i in range(s['a'], s['b'])}
         for s, first in enumerate(blocks):
-            if not first['name'] or _base(first['color']) != _base(secs[m]['name']):
+            if not first['name']:
                 continue
             for again in (False, True):
                 path = _path(blocks, s, again)
                 if path is None:
                     continue
                 best, noted, other = None, 0, 0
-                for k, (cell, block, starts, ends, whole) in enumerate(path):
+                for k, (cell, _, starts, ends, whole) in enumerate(path):
                     i = begin + k
                     if (i >= n or self.bars[cell['show']]['beats'] != self.bars[i]['beats']
-                            or _base(block['color']) != _base(section[i]['name'])
                             or (i == section[i]['a'] and not (starts or cell['open']))):
                         break
                     d = _alike(self.bars[cell['show']], self.bars[i])
                     noted, other = noted + (d > 0), other + (d == 2)
-                    done = i + 1 == section[i]['b'] or ends or (k + 1) % 4 == 0
+                    done = i + 2 >= section[i]['b'] or ends or (k + 1) % 4 == 0
                     if done and whole and d < 2 and k >= 7 and other <= (k + 1) // 8 and noted <= (k + 1) // 3:
                         best = (k + 1, noted, other)
                 if best:
