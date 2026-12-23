@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QStyledItemDelegate, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
-                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
+                               QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStyleFactory,
                                QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from . import __version__, addons, analysis, audio, devices, leadsheet, lyrics, progress, updater
@@ -67,6 +67,8 @@ QTableView, QListWidget {{ background: #121110; border: 1px solid {LINE}; border
 QListWidget::item {{ padding: 7px 8px; border-radius: 6px; }}
 QListWidget::item:selected {{ background: {ACC}; color: white; }}
 QHeaderView::section {{ background: {PANEL}; color: {SOFT}; border: 0; border-bottom: 1px solid {LINE}; padding: 6px; font-weight: 600; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid #6a625b; border-radius: 8px; background: #121110; }}
+QRadioButton::indicator:checked {{ width: 6px; height: 6px; border: 5px solid {ACC}; background: white; }}
 QSlider::groove:horizontal {{ height: 6px; background: {LINE}; border-radius: 3px; }}
 QSlider::sub-page:horizontal {{ background: {ACC}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ background: {INK}; width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; }}
@@ -1037,6 +1039,7 @@ class MainWindow(QMainWindow):
         self.sheet = None
         self._sheet_busy = set()
         self._sheet_error = {}
+        self._sheet_redo = {}  # song whose lead sheet is made again: (keep the corrections, how many didn't fit before)
         self._sheet_read = 0.0  # when the progress was last looked at
         self._sheet_left = (None, None)  # when the analysis began, and progress.TimeLeft for it
         self._sheet_draft = None  # stamp of the unfinished lead sheet in the window
@@ -2053,6 +2056,7 @@ class MainWindow(QMainWindow):
             w.words.setChecked(self.settings.value('sheet_words', 'true') in (True, 'true'))
             w.play_btn.clicked.connect(self.toggle)
             w.setting.connect(self._sheet_setting)
+            w.redo.clicked.connect(self._sheet_redo_ask)
             w.view.bar_clicked.connect(self._sheet_play)
             w.view.bar_edit.connect(self._sheet_edit)
             w.view.bar_menu.connect(self._sheet_menu)
@@ -2084,7 +2088,7 @@ class MainWindow(QMainWindow):
             return
         a = self._analysis_of(s) or {}
         data = a.get('sheet') or {}
-        if data.get('version') != leadsheet.VERSION:
+        if data.get('version') != leadsheet.VERSION or s['id'] in self._sheet_redo:
             if self._sheet_error.get(s['id']):
                 w.show_message('Could not make a lead sheet: %s.' % self._sheet_error[s['id']])
                 return
@@ -2122,7 +2126,8 @@ class MainWindow(QMainWindow):
         if new:
             self._sheet_draft, data = new
             try:
-                sheet = leadsheet.build(data, [], 'audio', leadsheet.stored(s), self.player.duration)
+                mine = leadsheet.stored(s) if self._sheet_redo.get(s['id'], (True,))[0] else {}
+                sheet = leadsheet.build(data, [], 'audio', mine, self.player.duration)
                 w.show_draft(sheet, leadsheet.note_names(s['key'], self.whole), self.whole, data['heard'])
             except (KeyError, IndexError, TypeError, ValueError):
                 pass  # only a preview
@@ -2175,6 +2180,72 @@ class MainWindow(QMainWindow):
         if name == 'shift':
             value = ((leadsheet.stored(self.song).get('shift') or 0) + value) % self.sheet['meter']
         self._save_sheet(**{name: value})
+
+    def _sheet_redo_ask(self):
+        """Make the lead sheet again. Nothing of the old one changes until the new one is ready."""
+        if not self.song or not self.sheet:
+            return
+        s = self.song
+        mine, before = leadsheet.corrections(s), leadsheet.stored(s).get('before')
+        d = QDialog(self.sheet_win)
+        d.setWindowTitle('Redo lead sheet')
+        v = QVBoxLayout(d)
+        v.setSpacing(10)
+
+        def text(words, soft=False):
+            lbl = QLabel(words, objectName='soft' if soft else '')
+            lbl.setWordWrap(True)
+            lbl.setMinimumWidth(440)
+            v.addWidget(lbl)
+        text('Tempo listens to the whole song again and makes a new lead sheet. This takes a minute or two.')
+        text('The chords usually come out the same, unless you have split the song into instruments '
+             'or updated Tempo since the last time.', True)
+        keep = QRadioButton('Keep my corrections')
+        fresh = QRadioButton('Start over without my corrections')
+        keep.setChecked(True)
+        if mine:
+            text('You have corrected: %s.' % leadsheet.describe(mine))
+            v.addWidget(keep)
+            v.addWidget(fresh)
+            text('If you start over, your corrections are put aside. You can bring them back from this window.', True)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        bb.addButton('Redo', QDialogButtonBox.AcceptRole).setDefault(True)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        back = []
+        if before:
+            text('Put aside earlier: %s.' % leadsheet.describe(before))
+            b = QPushButton('Bring back these corrections', autoDefault=False)
+            if mine:
+                b.setToolTip('The corrections you have now are put aside instead')
+            b.clicked.connect(lambda: (back.append(True), d.reject()))
+            v.addWidget(b, 0, Qt.AlignLeft)
+        v.addWidget(bb)
+        ok = d.exec()
+        if back:
+            self.lib.update(s['id'], **leadsheet.swap_corrections(self.lib.get(s['id']), before))
+            if self.song and self.song['id'] == s['id']:
+                self.song = self.lib.get(s['id'])
+                self._refresh_sections()
+        elif ok:
+            self._sheet_error.pop(s['id'], None)
+            self._sheet_redo[s['id']] = (keep.isChecked(), self.sheet['lost'] if self.sheet else 0)
+            self._refresh_sheet()
+
+    def _sheet_redone(self, sid, problem, lost=0):
+        """Tell what the user would not see by themselves after making the lead sheet again."""
+        w = self.sheet_win
+        if problem:
+            text = 'Could not redo the lead sheet: %s.\n\nYour old lead sheet is still there.' % problem
+        elif lost:
+            text = ('The new bar lines are in other places, so %d of the bars you corrected no longer fit and '
+                    'don’t show. They are still saved: try moving the bar lines with ◂ ▸.' % lost)
+        else:
+            return
+        if w and w.isVisible() and self.song and self.song['id'] == sid:
+            QTimer.singleShot(0, lambda: QMessageBox.information(w, 'Redo lead sheet', text))
+        else:
+            self.status(text.replace('\n\n', ' '))
 
     def _sheet_play(self, i):
         if self.sheet and i < len(self.sheet['bars']):
@@ -2354,7 +2425,11 @@ class MainWindow(QMainWindow):
             if sid in self._sheet_busy:
                 self._sheet_busy.discard(sid)
                 self._sheet_error[sid] = err
+                redo = self._sheet_redo.pop(sid, None)
                 self._refresh_sheet()
+                if redo:
+                    self._sheet_redone(sid, err)
+                    return
             if self.song and self.song['id'] == sid:
                 self.status('Could not find the beat: ' + err)
             return
@@ -2368,15 +2443,24 @@ class MainWindow(QMainWindow):
         if 'segments' not in res and old.get('segments'):
             res = dict(res, segments=old['segments'])
         failed = res.pop('sheet_error', None)
+        redo = None
         if 'sheet' in res or failed:
             self._sheet_busy.discard(sid)
             self._sheet_error[sid] = failed
+            redo = self._sheet_redo.pop(sid, None)
             took = self.analyzer.took.pop(sid, None)
             if took and s['duration']:  # for the time left of the next song
                 self.settings.setValue('sheet_speed_split' if took[1] else 'sheet_speed', took[0] / s['duration'])
         if 'sheet' not in res and old.get('sheet'):
             res = dict(res, sheet=old['sheet'])
         fields = {'analysis': json.dumps(res)}
+        if redo and not redo[0] and not failed:
+            fields.update(leadsheet.swap_corrections(s, {}))
+        elif redo and not failed:
+            mine = leadsheet.stored(s)
+            if mine.get('shift'):
+                mine['shift'] = leadsheet.same_shift(old.get('sheet') or {}, res['sheet'], mine)
+                fields['leadsheet'] = json.dumps(mine)
         if not s['bpm'] and res.get('bpm'):
             fields['bpm'] = res['bpm']
         if not (s['key'] or '').strip() and res.get('key'):
@@ -2394,6 +2478,9 @@ class MainWindow(QMainWindow):
             else:
                 self.status('“%s”: %s, %g BPM' % (self.song['title'] or 'Song', self.song['key'] or '?',
                                                     self.song['bpm'] or 0))
+        if redo:
+            lost = self.sheet['lost'] if redo[0] and self.sheet and self.song and self.song['id'] == sid else 0
+            self._sheet_redone(sid, failed, lost if lost > redo[1] else 0)
         self._refresh_later.start()
 
     def _toggle_click(self, on):

@@ -85,6 +85,10 @@ Player (double-click a song)
     Click a bar to play from it, double-click to change its chords,
     right-click to rename or move sections. If the bars are wrong, change
     "Beats per bar" or move the bar lines at the top. Chords follow "Pitch".
+    "Redo..." listens to the song again and makes a new sheet, for example
+    after you have split the song into instruments. You choose whether to keep
+    your corrections. If you start over they are put aside, and "Redo..." can
+    bring them back.
     It looks like a printed lead sheet. The slashes are the beats: Tempo finds
     the chords but not the melody. Songs with timed lyrics have the words under
     the bars ("Lyrics" turns them off). Only the start of each line is known, so

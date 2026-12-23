@@ -884,6 +884,9 @@ class LeadSheetWindow(QWidget):
             for w in ws:
                 t.addWidget(w)
         t.addSpacing(4)
+        self.redo = QPushButton('Redo…')
+        self.redo.setToolTip('Listen to the song again and make a new lead sheet. You choose what happens to your corrections')
+        t.addWidget(self.redo)
         self.pdf = QPushButton('PDF…', clicked=self.save_pdf)
         self.pdf.setToolTip('Save the lead sheet as a PDF and open it, to print it or give it to a student')
         t.addWidget(self.pdf)

@@ -76,7 +76,7 @@ def settle():
 w = tapp.MainWindow()
 w.analyzer.add = lambda *a, **k: None  # already analysed
 w.lib.add_paths([os.path.dirname(song)])
-sid = w.lib.songs('all', 'Check')[0]['id']
+sid = next(r['id'] for r in w.lib.songs('all', 'Check') if r['path'] == song)  # not of an earlier run
 w.lib.update(sid, key=found['key'], bpm=found['bpm'], analysis=json.dumps(found))
 w.refresh()
 s = w.lib.get(sid)
@@ -98,6 +98,51 @@ for compact in (False, True):
 pdf = os.path.join(WORK, 'check.pdf')
 assert leadsheet_view.write_pdf(pdf, sheet.view) and os.path.getsize(pdf) > 1000
 print('lead sheet: %d bars in %d rows' % (len(w.sheet['bars']), len(sheet.view.rows)))
+
+# make it again: without, and then with, the user's corrections. Nothing the user did may get lost
+shown = []
+tapp.QMessageBox.information = lambda parent, title, text: shown.append(text)
+
+
+def redo(choice, result):
+    def answer(d):
+        for b in d.findChildren(tapp.QRadioButton) + d.findChildren(tapp.QPushButton):
+            if b.text() == choice:
+                b.setChecked(True) if isinstance(b, tapp.QRadioButton) else b.click()
+                return isinstance(b, tapp.QRadioButton)
+        raise AssertionError('no choice called ' + choice)
+    tapp.QDialog.exec = answer
+    sheet.redo.click()
+    settle()
+    if result is not None:
+        assert w.sheet is None and not sheet.busy.isHidden(), 'the sheet is not being made again'
+        w._on_analyzed(sid, *result)
+        settle()
+    assert w.sheet and w.sheet['bars'], 'no lead sheet after making it again'
+    return leadsheet.corrections(w.lib.get(sid))
+
+
+again = lambda: (json.loads(json.dumps(found)), '')
+w._sheet_set_chords([2, 5], 'Am7')
+w._sheet_setting('shift', 1)
+w._sheet_save_sections(lambda items: [{'t': 0.0, 'name': 'Mine'}])
+mine = leadsheet.corrections(w.song)
+assert set(mine) == {'chords', 'shift', 'sections'}
+assert redo('Keep my corrections', again()) == mine and not shown
+assert redo('Start over without my corrections', (None, 'no file')) == mine and 'no file' in shown.pop()
+assert redo('Start over without my corrections', again()) == {}
+assert not any(b['edited'] for b in w.sheet['bars'])
+w._sheet_set_chords([1], 'G')
+assert redo('Bring back these corrections', None) == mine
+assert set(redo('Bring back these corrections', None)) == {'chords'}, 'the later correction is gone'
+assert redo('Bring back these corrections', None) == mine
+moved = json.loads(json.dumps(found))  # an analysis that hears the bar lines a beat later
+moved['sheet']['bar1'] = moved['sheet']['beats'][moved['sheet']['beats'].index(moved['sheet']['bar1']) + 1]
+lines = [b['t'] for b in w.sheet['bars']]
+redo('Keep my corrections', (moved, ''))
+assert [b['t'] for b in w.sheet['bars']] == lines, "the user's bar lines moved"
+assert sum(b['edited'] for b in w.sheet['bars']) == 2 and not shown
+print('redo: corrections kept, put aside and brought back')
 sheet.show_progress(0.5, 'Listening…', progress.time_text(30))
 sheet.show_draft(leadsheet.build(draft[1], [], 'audio', {}, 48.0), heard=draft[1]['heard'], names=leadsheet.note_names(''))
 settle()

@@ -19,6 +19,7 @@ from . import chords as chords_mod
 from . import naming
 from . import parts as parts_mod
 from . import progress
+from . import sections as sections_mod
 
 VERSION = 4
 METERS = (2, 3, 4, 5, 6, 7, 8)
@@ -365,6 +366,54 @@ def stored(song):
     return d if isinstance(d, dict) else {}
 
 
+# What the user corrected in the song itself; the rest ('per_row') is how they like to read it.
+CORRECTIONS = ('chords', 'bar_lines', 'shift', 'meter')
+
+
+def corrections(song):
+    """Everything the user corrected, with their own sections as 'sections'. Empty when they changed nothing."""
+    d = {k: v for k, v in stored(song).items() if k in CORRECTIONS and v}
+    if sections_mod.stored(song) is not None:
+        d['sections'] = song['sections']
+    return d
+
+
+def swap_corrections(song, new):
+    """-> the song fields 'leadsheet' and 'sections' with `new` (see corrections) in place of the user's present
+    corrections. Those are put aside under 'before', so that they can always be brought back."""
+    now, d = corrections(song), stored(song)
+    before = now or (d.get('before') if not new else None)
+    d = {k: v for k, v in d.items() if k not in CORRECTIONS and k != 'before'}
+    d.update((k, v) for k, v in new.items() if k != 'sections')
+    if before:
+        d['before'] = before
+    return {'leadsheet': json.dumps(d) if d else '', 'sections': new.get('sections') or ''}
+
+
+def describe(found):
+    """The result of corrections() in words: 'chords in 3 bars, your sections'."""
+    n = len(found.get('chords') or ())
+    return ', '.join(text for text, there in (
+        ('chords in %d bar%s' % (n, '' if n == 1 else 's'), n),
+        ('your sections', found.get('sections')),
+        ('moved bar lines', found.get('bar_lines') or found.get('shift')),
+        ('beats per bar', found.get('meter'))) if there)
+
+
+def same_shift(old, new, mine):
+    """'All bars start a beat later' counts from the bar lines Tempo found. -> the shift that keeps the user's
+    bar lines where they are when a new analysis found others."""
+    shift = mine.get('shift') or 0
+    a, b = np.array(old.get('beats') or ()), np.array(new['beats'])
+    if not shift or not len(a) or not len(b):
+        return shift
+    near = lambda beats, t: int(np.argmin(np.abs(beats - t)))
+    i = near(a, old['bar1']) + shift
+    if i >= len(a):
+        i -= mine.get('meter') or old['meter']
+    return (near(b, a[i]) - near(b, new['bar1'])) % (mine.get('meter') or new['meter'])
+
+
 def _place(times, bars, cuts):
     """The bar each section starts at: near its time, preferably at a clear change in the music and
     giving the sections usual lengths."""
@@ -447,13 +496,16 @@ def build(sheet, sections, source, mine, duration):
         bars.pop(0)
     while len(bars) > 1 and all(c == 'N' for _, c in bars[-1]['chords']):
         bars.pop()
+    lost = 0  # corrected chords that fit no bar
     for t, text in mine.get('chords') or []:
         b = min(bars, key=lambda b: abs(b['t'] - t), default=None)
         if b and abs(b['t'] - t) < 0.3 * (b['end'] - b['t']):
             words = text.split()
             b['chords'] = [(k * b['beats'] / len(words), w) for k, w in enumerate(words)]
             b['edited'] = True
-    out = {'meter': meter, 'bars': bars, 'sections': []}
+        else:
+            lost += 1
+    out = {'meter': meter, 'bars': bars, 'sections': [], 'lost': lost}
     n = len(bars)
     if n:
         marks = [(k, s) for k, s in enumerate(sections) if s['t'] < bars[-1]['end']]
