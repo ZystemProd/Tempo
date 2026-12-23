@@ -5,40 +5,24 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 import xml.dom.minidom
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = tempfile.mkdtemp()
-os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 os.environ['TEMPO_DATA_DIR'] = os.path.join(WORK, 'data')
-sys.path.insert(0, ROOT)
 sys.excepthook = lambda *e: (sys.__excepthook__(*e), os._exit(1))  # also errors inside Qt's own calls
 
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QStandardPaths  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-QStandardPaths.setTestModeEnabled(True)
-
-
-class _Stream:
-    latency = 0.0
-
-    def __init__(self, **k):
-        pass
-
-    start = stop = close = lambda self: None
-
-
-_sd = types.ModuleType('sounddevice')
-_sd.query_devices = lambda kind=None: {'default_samplerate': 44100.0}
-_sd.OutputStream = _Stream
-sys.modules['sounddevice'] = _sd
+import sandbox  # noqa: E402
 
 from tempo import app as tapp, audio, leadsheet, leadsheet_view, melody, notation, progress, words  # noqa: E402
 
-subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'check_library.py')], timeout=300, check=True)
+sandbox.separate(tapp, os.path.join(WORK, 'library'))
+# the other checks, at the same time
+OTHERS = {name: subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools', name + '.py')])
+          for name in ('check_library', 'check_playback', 'check_app')}
 
 # C, F, G and C again, a bar each at 120 beats a minute, with a click on every beat
 SR, BARS = 44100, 24
@@ -234,6 +218,8 @@ settle()
 assert not sheet.grab().isNull() and sheet.draft.known, 'the unfinished lead sheet is empty'
 sheet.close()
 w.player.close()
+for name, other in OTHERS.items():
+    assert other.wait(timeout=300) == 0, name + '.py found a problem'
 print('All right.')
 sys.stdout.flush()
 os._exit(0)  # don't wait for background threads
