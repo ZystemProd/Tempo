@@ -96,6 +96,11 @@ Player (double-click a song)
     after you have split the song into instruments. You choose whether to keep
     your corrections. If you start over they are put aside, and "Redo..." can
     bring them back.
+    A dotted line under a chord means that Tempo is not sure of it: check
+    those by ear first. In the songs it was tested on almost half of them were
+    wrong, and about half of all wrong chords had one. It is about the chord
+    itself, not its 7th or bass note. It goes away when you change the chords
+    of the bar, and it is not in the PDF or MusicXML file.
     It looks like a printed lead sheet. Once a song is split into instruments,
     Tempo also writes out the sung melody. Expect some wrong notes: about
     8 of 10 were right in the song it was tested on. Right-click a bar and

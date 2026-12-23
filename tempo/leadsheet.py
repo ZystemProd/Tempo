@@ -25,7 +25,10 @@ from . import progress
 from . import sections as sections_mod
 from . import words as words_mod
 
-VERSION = 5
+VERSION = 6
+# Below this certainty (see chords.certainty) a chord gets a dotted line. On eight real songs that was 1 in 12
+# chords; almost half of those were wrong, and they were half of all the wrong ones.
+SURE = 0.5
 METERS = (2, 3, 4, 5, 6, 7, 8)
 
 
@@ -262,7 +265,8 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
         raise ValueError('no steady beat found in this song')
     beats, bar1, lines, starts, pen = _bar_grid(found, meter, first, duration)
     edges = np.r_[beats, duration]
-    chords = _changes(beats, _labels(P, P2, edges, starts, meter, pen))
+    labels = _labels(P, P2, edges, starts, meter, pen)
+    chords = _changes(beats, labels)
     # silence at the start and end is not part of the song
     rms = np.array([np.sqrt(np.mean(mono[int(a * chords_mod.SR):max(int(b * chords_mod.SR), int(a * chords_mod.SR) + 1)] ** 2))
                     for a, b in zip(edges[:-1], edges[1:])])
@@ -271,6 +275,7 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
     end = float(edges[loud[-1] + 1]) if len(loud) else duration
     out = {'version': VERSION, 'meter': meter, 'bar1': round(bar1, 3), 'lines': lines,
            'beats': [round(float(t), 3) for t in beats], 'chords': chords,
+           'sure': [round(100 * x) for x in chords_mod.certainty(P, P2, edges, labels)],  # for every beat, in percent
            'start': round(start, 3), 'end': round(end, 3)}
     progress.step('sections')
     bars = [i for i in starts if start - 1e-3 <= beats[i] < end - 1e-3]
@@ -478,7 +483,8 @@ def bars_per_row(lengths):
 
 def build(sheet, sections, source, mine, duration):
     """-> {'meter', 'per_row', 'bars': [...], 'sections': [...]}.
-    A bar: {'t', 'end', 'beats', 'chords': [(beat, label), ...], 'edited', 'at': its first beat in the sheet, 'notes':
+    A bar: {'t', 'end', 'beats', 'chords': [(beat, label), ...], 'unsure': the numbers of the chords in that list that
+    Tempo is not sure of, 'edited', 'at': its first beat in the sheet, 'notes':
     the melody as [[tick, ticks, midi, whether it goes on in the next bar], ...], 'tied': whether the first note goes on
     from the bar before, 'clear': how clearly a syllable begins on every note, 0..1, 'sung_edited'}; a section: {'name', 'a', 'b',
     'marker'} with its bars a..b-1 and the index of the marker it comes from (None: before the first)."""
@@ -492,6 +498,7 @@ def build(sheet, sections, source, mine, duration):
     starts = bar_starts(beats, meter, sheet['bar1'], shift, lines + list(mine.get('bar_lines') or ()))
     edges = np.r_[beats, max(duration, beats[-1] + 0.1)] if len(beats) else beats
     ch = sheet['chords']
+    sure = sheet.get('sure') or [100] * len(beats)  # the preview has none
     ct = np.array([c[0] for c in ch]) - 0.02
     label = lambda t: ch[max(0, int(np.searchsorted(ct, t, side='right')) - 1)][1]
     bars = []
@@ -505,7 +512,9 @@ def build(sheet, sections, source, mine, duration):
             c = label((edges[x] + edges[x + 1]) / 2)
             if not inside or inside[-1][1] != c:
                 inside.append((x - i, c))
-        bars.append({'t': t, 'end': end, 'beats': j - i, 'chords': inside, 'edited': False, 'at': i,
+        ends = [x for x, _ in inside[1:]] + [j - i]
+        unsure = [k for k, ((a, _), b) in enumerate(zip(inside, ends)) if np.mean(sure[i + a:i + b]) < 100 * SURE]
+        bars.append({'t': t, 'end': end, 'beats': j - i, 'chords': inside, 'unsure': unsure, 'edited': False, 'at': i,
                      'notes': [], 'clear': [], 'tied': False, 'sung_edited': False})
     # an upbeat before the first full bar only counts when there is harmony in it
     if len(bars) > 1 and bars[0]['beats'] < meter and all(c == 'N' for _, c in bars[0]['chords']):
@@ -518,7 +527,7 @@ def build(sheet, sections, source, mine, duration):
         if b and abs(b['t'] - t) < 0.3 * (b['end'] - b['t']):
             words = text.split()
             b['chords'] = [(k * b['beats'] / len(words), w) for k, w in enumerate(words)]
-            b['edited'] = True
+            b['edited'], b['unsure'] = True, []
         else:
             lost += 1
     lost += _add_melody(bars, sheet.get('melody') or (), sheet.get('begins') or (), mine.get('melody') or ())
@@ -1072,6 +1081,17 @@ def plain(sheet):
     """The sheet with every bar written out, in the same form as compact()."""
     return [{'name': s['name'], 'color': s['name'], 'a': s['a'], 'b': s['b'],
              'runs': [[_written([i], [0], (i, []), None, 1) for i in range(s['a'], s['b'])]]} for s in sheet['sections']]
+
+
+def unsure(sheet, cell):
+    """The numbers of the chords in a written bar that Tempo is not sure of: in at least half of the times it is played."""
+    bars = sheet['bars']
+    show = bars[cell['show']]
+    if show['edited']:
+        return []
+    same = [bars[i] for i in cell['bars'] if [_parts_of(c)[:2] for _, c in bars[i]['chords']]
+            == [_parts_of(c)[:2] for _, c in show['chords']]]
+    return [k for k in range(len(show['chords'])) if 2 * sum(k in b['unsure'] for b in same) >= len(same)]
 
 
 def ordinal(n):

@@ -5,6 +5,10 @@ before it is published. Write for a musician, not a programmer: one line for eac
 The first sentence is shown in bold, and the rest explains it. Leave out changes to the code itself; if
 there is nothing else, write "Small improvements behind the scenes."
 
+## 1.18.0
+- See which chords to check. A dotted line under a chord in the lead sheet means that Tempo is not sure of it.
+- Older lead sheets get the lines too. Tempo listens to a song once more when you open its lead sheet, and keeps your corrections.
+
 ## 1.17.1
 - A clearer update window. It lists what is new in plain words, including the versions you skipped.
 

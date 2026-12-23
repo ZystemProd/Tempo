@@ -206,6 +206,16 @@ w._sheet_set_chords([1], 'G')
 assert redo('Bring back these corrections', None) == mine
 assert set(redo('Bring back these corrections', None)) == {'chords'}, 'the later correction is gone'
 assert redo('Bring back these corrections', None) == mine
+assert len(found['sheet']['sure']) == len(found['sheet']['beats'])
+assert min(found['sheet']['sure'][8:88]) >= 50, 'not sure of the plainest chords'
+doubt = json.loads(json.dumps(found))  # an analysis that is not sure of bars 6 and 7
+both = leadsheet.build(doubt['sheet'], [], '', {}, 48.0)['bars'][5:7]
+for b in both:
+    doubt['sheet']['sure'][b['at']:b['at'] + b['beats']] = [20] * b['beats']
+for mine_too, marked in (({}, [5, 6]), ({'chords': [[b['t'], 'G']]}, [5])):  # a corrected bar has no mark
+    tried = leadsheet.build(doubt['sheet'], [], '', mine_too, 48.0)
+    assert [i for i, x in enumerate(tried['bars']) if x['unsure']] == marked
+assert [i for run in leadsheet.plain(tried)[0]['runs'] for i, c in enumerate(run) if leadsheet.unsure(tried, c)] == [5]
 moved = json.loads(json.dumps(found))  # an analysis that hears the bar lines a beat later
 moved['sheet']['bar1'] = moved['sheet']['beats'][moved['sheet']['beats'].index(moved['sheet']['bar1']) + 1]
 lines = [b['t'] for b in w.sheet['bars']]

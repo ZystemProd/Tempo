@@ -302,6 +302,28 @@ def beat_scores(P, beats, P2=None):
     return names, scores
 
 
+def certainty(P, P2, beats, labels):
+    """How sure the two networks are of the chord in every beat, 0..1: how likely they find its root and its
+    kind (major, minor, sus...). The bass note and the 7th don't count. labels: a chord for every beat."""
+    out = []
+    kinds = {name: (triad,) if triad not in (2, 3) else (2, 3) for name, triad, *_ in _TYPES}
+    for a, b, label in zip(beats[:-1], beats[1:], labels):
+        i, j = int(a * SR / HOP), int(a * FPS2)
+        p, p2 = P[i:max(i + 1, int(b * SR / HOP))], P2[j:max(j + 1, int(b * FPS2))]
+        if not len(p) or not len(p2):  # after the last answer
+            out.append(out[-1] if out else 1.0)
+            continue
+        if label == 'N':
+            one, two = p[:, 0], p2[:, 24]
+        else:
+            root, _, name = label.partition(':')
+            root = ROOTS.index(root)
+            one = sum(p[:, 1 + 12 * triad + root] for triad in kinds[name])
+            two = p2[:, 2 * root + (kinds[name][0] in (1, 4))]
+        out.append(float(one.mean() + two.mean()) / 2)
+    return out
+
+
 def quick(P2, beats, penalties):
     """A first idea of the chord in every beat from the second network alone: major, minor or none."""
     names = ['%s:%s' % (r, q) for r in ROOTS for q in ('maj', 'min')] + ['N']
