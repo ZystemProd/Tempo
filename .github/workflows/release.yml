@@ -240,6 +240,8 @@ jobs:
     if: needs.version.outputs.publish == 'true' && needs.version.outputs.quick == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - run: python3 packaging/notes.py "${{ needs.version.outputs.tag }}" > notes.md
       - uses: actions/download-artifact@v4
         with:
           pattern: Tempo-*
@@ -250,7 +252,7 @@ jobs:
           tag_name: ${{ needs.version.outputs.tag }}
           name: Tempo ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: notes.md
           files: out/*
 
   # Other updates are published together with the apps.
@@ -259,6 +261,8 @@ jobs:
     if: needs.version.outputs.publish == 'true' && needs.version.outputs.quick != 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - run: python3 packaging/notes.py "${{ needs.version.outputs.tag }}" > notes.md
       - uses: actions/download-artifact@v4
         with:
           pattern: '{Tempo,app}-*'
@@ -269,7 +273,7 @@ jobs:
           tag_name: ${{ needs.version.outputs.tag }}
           name: Tempo ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: notes.md
           files: out/*
 
   # These only add files, so a newer version that was published meanwhile stays the latest.

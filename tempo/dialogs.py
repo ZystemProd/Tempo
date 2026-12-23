@@ -1,10 +1,13 @@
-"""The windows for sync and for the details of a song."""
+"""The windows for sync, for the details of a song and for a new version."""
+import html
 import os
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
+
+from .look import ACC, LOOP, app_icon
 
 
 class SyncDialog(QDialog):
@@ -109,3 +112,93 @@ class InfoDialog(QDialog):
         tags = ', '.join(t.strip() for t in self.tags.text().split(',') if t.strip())
         return dict(title=self.title.text().strip(), artist=self.artist.text().strip(), album=self.album.text().strip(),
                     bpm=self.bpm.value() or None, key=self.key.text().strip(), tags=tags)
+
+
+class UpdateDialog(QDialog):
+    """Tells what is new in a version and asks whether to install it. changes: see updater.changes()."""
+    WIDTH, LIST_HEIGHT = 520, 380
+
+    def __init__(self, parent, version, current, changes, how):
+        super().__init__(parent)
+        self.setObjectName('update')
+        self.setWindowTitle('Update Tempo')
+        self.setFixedWidth(self.WIDTH)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        head = QFrame(objectName='updateHead')
+        h = QHBoxLayout(head)
+        h.setContentsMargins(24, 18, 24, 18)
+        h.setSpacing(16)
+        icon = QLabel()
+        icon.setPixmap(app_icon().pixmap(56, 56))
+        h.addWidget(icon)
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        names.addWidget(QLabel('Tempo %s is here' % version, objectName='updateTitle'))
+        names.addWidget(QLabel('You have %s' % current, objectName='updateSub'))
+        h.addLayout(names, 1)
+        v.addWidget(head)
+
+        if changes:
+            v.addWidget(self._list(changes))
+
+        foot = QVBoxLayout()
+        foot.setContentsMargins(24, 14, 24, 20)
+        foot.setSpacing(16)
+        note = QLabel(how + ' Your library is kept.', objectName='soft')
+        note.setWordWrap(True)
+        foot.addWidget(note)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        later = QPushButton('Not now')
+        later.clicked.connect(self.reject)
+        row.addWidget(later)
+        now = QPushButton('Update now', objectName='accent')
+        now.setDefault(True)
+        now.clicked.connect(self.accept)
+        row.addWidget(now)
+        foot.addLayout(row)
+        v.addLayout(foot)
+        now.setFocus()
+        self.ensurePolished()
+        self.setFixedHeight(v.totalHeightForWidth(self.WIDTH))
+
+    def _list(self, changes):
+        page = QWidget(objectName='updateList')
+        v = QVBoxLayout(page)
+        v.setContentsMargins(24, 18, 24, 18)
+        v.setSpacing(12)
+        v.addWidget(QLabel('What’s new', objectName='title'))
+        colours, n = (LOOP, ACC), 0  # those of the icon
+        for version, lines in changes:
+            if len(changes) > 1:
+                v.addWidget(QLabel('Version ' + version, objectName='soft'))
+            for line in lines:
+                row = QHBoxLayout()
+                row.setSpacing(12)
+                bar = QFrame()
+                bar.setFixedWidth(4)
+                bar.setStyleSheet('background: %s; border-radius: 2px;' % colours[n % 2])
+                n += 1
+                row.addWidget(bar)
+                text = QLabel(self._html(line))
+                text.setTextFormat(Qt.RichText)
+                text.setWordWrap(True)
+                row.addWidget(text, 1)
+                v.addLayout(row)
+        area = QScrollArea()
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setWidgetResizable(True)
+        area.setWidget(page)
+        page.ensurePolished()
+        area.setFixedHeight(min(self.LIST_HEIGHT, v.totalHeightForWidth(self.WIDTH)))
+        return area
+
+    @staticmethod
+    def _html(line):
+        """The first sentence in bold, and what follows it on a line of its own."""
+        first, dot, rest = html.escape(line, quote=False).partition('. ')
+        return '<b>%s</b><br>%s' % (first, rest) if dot else '<b>%s</b>' % first.rstrip('.')

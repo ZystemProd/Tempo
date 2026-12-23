@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCom
 
 from . import __version__, analysis, audio, devices, leadsheet, sections as sections_mod, updater, waveform
 from .analyzer import Analyzer
-from .dialogs import InfoDialog
+from .dialogs import InfoDialog, UpdateDialog
 from .folders import data_dir, reveal
 from .instruments_part import InstrumentsPart
 from .library import Library
@@ -544,17 +544,12 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
     def _offer_update(self, rel):
         tag = rel.get('tag_name', '').lstrip('v')
         kind = rel['_plan']
-        notes = (rel.get('body') or '').strip()
-        if len(notes) > 700:
-            notes = notes[:700] + '…'
         size = updater.size_of(rel, kind)
         how = {'code': 'A quick update (%s). Tempo restarts by itself in a few seconds.',
                'source': 'Download: %s. Tempo updates itself and restarts.',
                'full': 'This version includes new built-in parts, so the whole app is downloaded (%s). '
                        'Tempo then replaces itself and restarts.'}[kind] % _size(size)
-        msg = 'Tempo %s is available (you have %s).\n\n%s%s\n\nYour library is kept. Update now?' % (
-            tag, __version__, (notes + '\n\n') if notes else '', how)
-        if QMessageBox.question(self, 'Update Tempo', msg) != QMessageBox.Yes:
+        if UpdateDialog(self, tag, __version__, rel.get('_changes') or [], how).exec() != QDialog.Accepted:
             return
         dlg = QProgressDialog('Updating to Tempo %s…' % tag, None, 0, 100, self)
         dlg.setWindowModality(Qt.WindowModal)

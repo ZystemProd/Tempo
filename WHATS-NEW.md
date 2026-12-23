@@ -1,0 +1,22 @@
+# What's new in Tempo
+
+What people read in Tempo's update window, newest version first. Every version needs its own part here
+before it is published. Write for a musician, not a programmer: one line for each change they can notice.
+The first sentence is shown in bold, and the rest explains it. Leave out changes to the code itself; if
+there is nothing else, write "Small improvements behind the scenes."
+
+## 1.17.1
+- A clearer update window. It lists what is new in plain words, including the versions you skipped.
+
+## 1.17.0
+- Zoom in on the waveform. Pinch, use the − and + buttons, or hold Ctrl (Cmd on Mac) and scroll.
+- Drag in the small overview strip. Move the frame to look elsewhere in the song, or drag its edges to zoom.
+- Bar numbers in the waveform. They show when you zoom in on a song that has a lead sheet.
+
+## 1.16.0
+- See the sung melody as notes on the lead sheet. It works for songs that are split into instruments.
+- Lyrics under the notes. Each syllable of timed lyrics stands under the note it is sung on.
+- Correct the melody. Right-click a bar and choose “Change melody…”.
+- Open lead sheets in MuseScore and other notation programs. Save them as MusicXML.
+- Redo a lead sheet. Keep your corrections, or put them aside and start over.
+- Better chords and tempo. Lead sheets are closer to the song from the start.
