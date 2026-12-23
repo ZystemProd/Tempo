@@ -1,4 +1,5 @@
 """Tempo desktop: song library + high-quality practice player."""
+import errno
 import json
 import os
 import sys
@@ -39,14 +40,14 @@ class Bus(QObject):
     """Signals used to hand results from worker threads back to the window."""
     loaded = Signal(int, object, object, object)
     load_failed = Signal(int, str)
-    added = Signal(int)
+    added = Signal(int, object)
     progress = Signal(float)
     exported = Signal(str, str)
     lyrics = Signal(int, object, str)
     update_info = Signal(object, str, bool)
     update_done = Signal(str, str)
     analyzed = Signal(int, object, str)
-    synced = Signal(int, str)
+    synced = Signal(int, int, str)
     joined = Signal(str)
     join_progress = Signal(int, int, str)
     addon_progress = Signal(float, str)
@@ -97,9 +98,7 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
         self.ly_lines, self.ly_times, self.ly_synced, self.ly_cur = [], [], False, -1
         self.ly_results, self.ly_token, self.ly_song = [], 0, None
         self.ly_rec, self.ly_offset = None, 0.0
-        self.bus.added.connect(lambda n: (self.refresh_sidebar(), self.refresh(),
-                                          self.status('Added %d song%s' % (n, '' if n == 1 else 's')),
-                                          self._queue_analysis()))
+        self.bus.added.connect(self._on_added)
         self.bus.analyzed.connect(self._on_analyzed)
         self.bus.synced.connect(self._on_synced)
         self.bus.joined.connect(self._on_joined)
@@ -997,13 +996,31 @@ class MainWindow(LyricsPart, SyncPart, SheetPart, InstrumentsPart, QMainWindow):
             self.status('Adding songs and copying them into your sync folder…')
 
         def work():
-            lib = Library(db_path, sync)
-            ids = lib.add_paths(paths)
-            if target.startswith('collection:') and ids:
-                lib.add_to_collection(int(target.split(':')[1]), ids)
-            self.bus.added.emit(len(ids))
+            ids, failed = [], []
+            try:
+                lib = Library(db_path, sync)
+                ids, failed = lib.add_paths(paths)
+                if target.startswith('collection:') and ids:
+                    lib.add_to_collection(int(target.split(':')[1]), ids)
+            except Exception as e:
+                failed.append(('', e))
+            self.bus.added.emit(len(ids), failed)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _on_added(self, n, failed):
+        self.refresh_sidebar()
+        self.refresh()
+        self.status('Added %d song%s' % (n, '' if n == 1 else 's'))
+        self._queue_analysis()
+        if failed:
+            lines = []
+            for path, e in failed[:8]:
+                why = 'the disk is full' if getattr(e, 'errno', None) == errno.ENOSPC else getattr(e, 'strerror', None) or str(e)
+                lines.append(': '.join(x for x in (os.path.basename(path), why or type(e).__name__) if x))
+            if len(failed) > len(lines):
+                lines.append('and %d more' % (len(failed) - len(lines)))
+            QMessageBox.warning(self, 'Add songs', 'Some songs could not be added:\n\n' + '\n'.join(lines))
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():

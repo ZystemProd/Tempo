@@ -58,7 +58,7 @@ audio.write_wav(song, np.stack([x, x], 1), sr)
 w = tapp.MainWindow()
 for f in ('ACDC - TNT.wav', 'Castle On The Hill.wav'):
     audio.write_wav(os.path.join(os.path.dirname(song), f), np.stack([x[:sr], x[:sr]], 1), sr)
-ids = w.lib.add_paths([os.path.dirname(song)])
+ids, _ = w.lib.add_paths([os.path.dirname(song)])
 for name in ('Drums', 'Guitar', 'Piano', 'Vocal'):
     w.lib.create_collection(name)
 w.refresh_sidebar()
