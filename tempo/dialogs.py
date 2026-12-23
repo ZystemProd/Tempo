@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from .look import ACC, LOOP, app_icon
+from .look import ACC, INK, LOOP, app_icon
 
 
 class SyncDialog(QDialog):
@@ -171,7 +171,7 @@ class UpdateDialog(QDialog):
         v.setContentsMargins(24, 18, 24, 18)
         v.setSpacing(12)
         v.addWidget(QLabel('What’s new', objectName='title'))
-        colours, n = (LOOP, ACC), 0  # those of the icon
+        colours, n = (LOOP, INK, ACC), 0  # those of the icon
         for version, lines in changes:
             if len(changes) > 1:
                 v.addWidget(QLabel('Version ' + version, objectName='soft'))
@@ -180,7 +180,7 @@ class UpdateDialog(QDialog):
                 row.setSpacing(12)
                 bar = QFrame()
                 bar.setFixedWidth(4)
-                bar.setStyleSheet('background: %s; border-radius: 2px;' % colours[n % 2])
+                bar.setStyleSheet('background: %s; border-radius: 2px;' % colours[n % 3])
                 n += 1
                 row.addWidget(bar)
                 text = QLabel(self._html(line))
