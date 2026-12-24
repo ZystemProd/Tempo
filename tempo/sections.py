@@ -141,6 +141,8 @@ def for_song(song, lyrics_lines=None, lyrics_synced=False, lyrics_offset=0.0, an
         items = naming.sections(analysis['sheet'], lines, (song or {}).get('title') or '')
         if items:
             return items, 'lyrics' if lines else 'audio'
+        if analysis['sheet'].get('parts') and analysis.get('segments'):  # from an older Tempo, until its lead sheet opens
+            return from_segments(analysis['segments']), 'audio'
     if lines:
         items = from_lyrics(lines, duration)
         if items:

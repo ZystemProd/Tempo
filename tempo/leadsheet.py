@@ -18,7 +18,7 @@ import numpy as np
 from . import beats as beats_mod, chords as chords_mod, naming, parts as parts_mod, progress
 from .singing import _add_melody
 
-VERSION = 8
+VERSION = 9
 # Below this certainty (see chords.certainty) a chord gets a dotted line. On seven real songs that was 1 in 12
 # chords; almost half of those were wrong, and they were half of all the wrong ones.
 SURE = 0.5
@@ -275,9 +275,9 @@ def analyse(mono, P=None, act=None, band=None, P2=None):
     if len(bars) >= 2:
         be = np.r_[beats[bars], end]
         if len(bars) >= 8:
-            first, kinds, cut, features, heard = parts_mod.find(mono, be)
+            first, kinds, cut, features, said = parts_mod.find(mono, be)
             names = naming.names_of(kinds)
-            out['parts'] = naming.pack(naming.summary(features, heard))
+            out['parts'] = naming.pack(naming.summary(features, said))
         else:  # too short to have parts
             first, names, cut = [0], ['A'], np.zeros(len(bars))
         out['cuts'] = [[round(float(t), 2), round(float(c), 2)] for t, c in zip(be[:-1], cut)]

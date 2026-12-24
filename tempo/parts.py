@@ -1,11 +1,12 @@
 """Find the parts of a song (intro, verse, chorus, ...) from its sound. numpy only.
 
-A small network reads the whole song bar by bar: the spectrum at eight places in the bar and how alike the
-bars are. For every bar it says how likely a new part starts there and what kind of part it is in.
+Four small networks read the whole song bar by bar: the spectrum at eight places in the bar and how alike the
+bars are. For every bar they say how likely a new part starts there and what kind of part it is in. They also
+learned to hear what the lyrics are like (is someone singing, do these words come back), which naming.py uses.
 divide() then picks the best division of the song, knowing how long parts usually are and which kind
 follows which.
 
-The network was trained for Tempo on the Harmonix Set (Nieto et al., ISMIR 2019; section labels under the
+The networks were trained for Tempo on the Harmonix Set (Nieto et al., ISMIR 2019; section labels under the
 MIT licence) with the spectrograms published by Foscarin, Schlüter & Widmer (CC BY 4.0). See
 assets/parts-LICENSE.txt.
 """
@@ -101,7 +102,9 @@ def _blocks(y, S, w):
 
 
 def _network(x, w):
-    """x: bar_features() -> (bars, 1 + kinds): log odds of a new part, then a score for every kind."""
+    """x: bar_features() -> (bars, 1 + kinds): log odds of a new part, then a score for every kind;
+    (bars, 5): log odds of singing, a new line, words that come back, the title, new words;
+    (bars, 12): alike in bars that seem to have the same words."""
     n = len(x)
     z = x - x.mean(axis=(0, 1))
     z = (z / (np.sqrt((z ** 2).mean(axis=(0, 1))) + 0.1)).reshape(n, -1)
@@ -110,7 +113,8 @@ def _network(x, w):
     u, v = _unit(z), _unit(band_shape(x).reshape(n, -1))
     S = np.stack([u @ u.T, v @ v.T])
     y = _linear(np.c_[z, level], w, 'inp') + _linear(np.c_[_changes(S), _place(n)], w, 'edge')
-    return _linear(_layer_norm(_blocks(y, S, w), w, 'n'), w, 'out')
+    y = _layer_norm(_blocks(y, S, w), w, 'n')
+    return _linear(y, w, 'out'), _linear(y, w, 'aux'), _unit(_linear(y, w, 'emb'))
 
 
 def _log_softmax(x):
@@ -149,11 +153,12 @@ def divide(out, lengths, follows, border=1.0, kind=0.25, length=0.6, order=0.5, 
 def find(mono, times):
     """mono: float32 at 22050 Hz. times: bar starts and the end, in seconds.
     -> (first bar of every part, number of its kind in NAMES, how likely a part starts at every bar,
-    bar_features(), what the network says about every bar)."""
+    bar_features(), what the networks say about every bar: see _network(), their (bars, 12) side by side)."""
     x = bar_features(beats_mod.spectrogram(mono), np.asarray(times, dtype=float))
     with np.load(WEIGHTS) as f:
         w = {k: f[k].astype(np.float64) for k in f.files}
     nets = sorted({k.split('/')[0] for k in w if '/' in k})
-    out = np.mean([_network(x, {k[len(m) + 1:]: v for k, v in w.items() if k.startswith(m + '/')}) for m in nets], axis=0)
+    said = [_network(x, {k[len(m) + 1:]: v for k, v in w.items() if k.startswith(m + '/')}) for m in nets]
+    out, words = (np.mean([s[i] for s in said], axis=0) for i in (0, 1))
     starts, kinds = divide(out, w['lengths'], w['follows'], *w['weights'])
-    return starts, kinds, 1 / (1 + np.exp(-out[:, 0])), x, out
+    return starts, kinds, 1 / (1 + np.exp(-out[:, 0])), x, (out, words, np.concatenate([s[2] for s in said], axis=1))
