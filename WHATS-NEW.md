@@ -5,6 +5,11 @@ before it is published. Write for a musician, not a programmer: one line for eac
 The first sentence is shown in bold, and the rest explains it. Leave out changes to the code itself; if
 there is nothing else, write "Small improvements behind the scenes."
 
+## 1.19.0
+- More right notes in the melody. When a singer slides up to a note, Tempo writes the note they land on, and it also listens to the chords and the key.
+- Lyrics stay better in place. The words of a line are less likely to end up one note late.
+- Older lead sheets get the better melody too. Tempo listens to a song once more when you open its lead sheet, and keeps your corrections.
+
 ## 1.18.2
 - Tempo tells you when a song can't be added. You see which song it was and why, and the others are still added.
 - Syncing is more robust. One damaged file in your sync folder no longer holds up your other songs.
