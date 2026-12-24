@@ -1,10 +1,11 @@
 """Name the parts of a song from its lyrics, its sound and its harmony together. numpy only.
 
 parts.py listens to the song once, in the background, and keeps a short summary of every bar: what the sound
-suggests, and what the harmony and the tone colour are like. Here a second, very small network reads that
-summary next to the timed lyrics, if there are any: which lines come back, where the singer pauses, where the
-title is sung, and which bars share their words or their harmony. It takes a fraction of a second, so it can
-run again whenever the lyrics change. Trained for Tempo, see assets/parts-LICENSE.txt.
+suggests, what the harmony and the tone colour are like, and which bars seem to have the same words. Here eight
+very small networks read that summary next to the timed lyrics, if there are any: which lines come back, where
+the singer pauses, where the title is sung, and which bars share their words or their harmony. It takes a
+fraction of a second, so it can run again whenever the lyrics change. Trained for Tempo, see
+assets/parts-LICENSE.txt.
 """
 import base64
 import os
@@ -17,6 +18,7 @@ from . import parts as parts_mod
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'naming.npz')
 SOUND = 1 + len(parts_mod.NAMES)  # numbers per bar from the network in parts.py
 HARMONY, COLOUR = 24, 8           # numbers per bar for the harmony and for the tone colour
+HEARD, SAME = 5, 48               # and for what the singing is like, and which bars seem to have the same words
 SCALE = 16.0                      # the numbers are stored as whole numbers from -127 to 127
 _FILLER = {'oh', 'ooh', 'ah', 'yeah', 'na', 'la', 'da', 'hey', 'uh', 'mm', 'whoa', 'woah', 'ohh', 'doo', 'ay', 'eh'}
 
@@ -66,10 +68,10 @@ def _same(a, b):
 
 def lyric_features(lines, times, title=''):
     """lines: [(seconds, text), ...], blank text for a pause. times: bar starts and the end of the song.
-    -> (bars, 10) about the words of every bar, and (bars, bars) how much two bars share their words."""
+    -> (bars, 11) about the words of every bar, and (bars, bars) how much two bars share their words."""
     times = np.asarray(times, dtype=float)
     n = len(times) - 1
-    F, L = np.zeros((n, 10)), np.zeros((n, n))
+    F, L = np.zeros((n, 11)), np.zeros((n, n))
     size = float(np.median(np.diff(times)))
     stamps = sorted((float(t), _words(x or '')) for t, x in lines or () if t is not None)
     sung = [(t, w, next((u for u, _ in stamps[k + 1:]), t + 3 * size)) for k, (t, w) in enumerate(stamps) if w]
@@ -100,6 +102,7 @@ def lyric_features(lines, times, title=''):
         if line_of[a] < 0 or F[a, 2] == 0:
             F[a, 2] = 1
             F[a, 3] = np.clip((t - before) / size, 0, 4) / 4
+            F[a, 10] = np.clip((t - times[a]) / size, -0.5, 1)  # just before the bar line, or some way into the bar
         for i in range(a, b + 1):
             if line_of[i] < 0 or i == a:
                 line_of[i], bar_of[i] = k, i - a
@@ -119,16 +122,22 @@ def lyric_features(lines, times, title=''):
 
 
 # ---------------------------------------------------------------- the network
-def _network(x, words, L, w):
-    """x: (bars, numbers) the summary of the sound. words, L: lyric_features().
-    -> (bars, 1 + kinds) like parts._network(), now with everything taken into account."""
+def _clues(x, words, L):
+    """What all the networks read. x: (bars, numbers) the summary of the sound. words, L: lyric_features()."""
     n = len(x)
-    out, harmony, colour = x[:, :SOUND], x[:, SOUND:SOUND + HARMONY], x[:, SOUND + HARMONY:]
-    h, c = parts_mod._unit(harmony), parts_mod._unit(colour)
-    S = np.stack([c @ c.T, h @ h.T, L])
+    out, harmony, colour, heard, same = np.split(x, np.cumsum([SOUND, HARMONY, COLOUR, HEARD]), axis=1)
+    h, c, s = parts_mod._unit(harmony), parts_mod._unit(colour), parts_mod._unit(same)
+    S = np.stack([c @ c.T, h @ h.T, L, s @ s.T])
     place = parts_mod._place(n)
-    change = np.c_[parts_mod._changes(S[:2]), place, parts_mod._changes(S[1:]), place]
-    y = parts_mod._linear(np.c_[out, 2 * h, 2 * c, words], w, 'inp') + parts_mod._linear(change, w, 'edge')
+    change = np.concatenate([np.c_[parts_mod._changes(S[k]), place] for k in ([0, 1], [1, 2], [3, 3])], axis=1)
+    bars = np.c_[out, 2 * h, 2 * c, words, 1 / (1 + np.exp(-heard))]
+    return [v.astype(np.float32) for v in (out, bars, change, S)]
+
+
+def _network(clues, w):
+    """-> (bars, 1 + kinds) like parts._network(), now with everything taken into account."""
+    out, bars, change, S = clues
+    y = parts_mod._linear(bars, w, 'inp') + parts_mod._linear(change, w, 'edge')
     y = parts_mod._blocks(y, S, w)
     return w['res'] * out + parts_mod._linear(parts_mod._layer_norm(y, w, 'n'), w, 'out')
 
@@ -139,16 +148,17 @@ _weights = {}
 def _load():
     if not _weights:
         with np.load(WEIGHTS) as f:
-            w = {k: f[k].astype(np.float64) for k in f.files}
+            w = {k: f[k].astype(np.float32 if '/' in k else np.float64) for k in f.files}
         nets = sorted({k.split('/')[0] for k in w if '/' in k})
         _weights['nets'] = [{k[len(m) + 1:]: v for k, v in w.items() if k.startswith(m + '/')} for m in nets]
         _weights.update({k: v for k, v in w.items() if '/' not in k})
     return _weights
 
 
-def summary(features, out):
-    """The short summary to keep with the song. features: parts.bar_features(), out: what the network in
-    parts.py made of them -> (bars, SOUND + HARMONY + COLOUR)."""
+def summary(features, said):
+    """The short summary to keep with the song. features: parts.bar_features(), said: what the networks in
+    parts.py made of them -> (bars, SOUND + HARMONY + COLOUR + HEARD + SAME)."""
+    out, heard, same = said
     w = _load()
     n = len(features)
     z = features - features.mean(axis=(0, 1))
@@ -157,7 +167,7 @@ def summary(features, out):
     shape = (shape - shape.mean(axis=(0, 1))).reshape(n, 2, 4, 64).mean(axis=2).reshape(n, -1)
     colour = z.mean(axis=1)
     even = lambda X: X / (np.linalg.norm(X, axis=1).mean() + 1e-9)
-    return np.c_[out, even(shape) @ w['harmony'], even(colour) @ w['colour']]
+    return np.c_[out, even(shape) @ w['harmony'], even(colour) @ w['colour'], heard, same]
 
 
 def names_of(kinds):
@@ -172,15 +182,29 @@ def names_of(kinds):
     return names
 
 
+_last = {}
+
+
 def sections(sheet, lines=None, title=''):
     """The sections of a song from its lead sheet data and its timed lyrics [(seconds, text), ...], if any.
     -> [{'t', 'name'}, ...], or None when the data has no summary (made by an older Tempo)."""
     times = [c[0] for c in sheet.get('cuts') or []]
     if not sheet.get('parts') or not times:
         return None
+    asked = (sheet['parts'], tuple(times), sheet['end'], tuple(map(tuple, lines or ())), title)
+    if _last.get('asked') != asked:  # the window asks again and again
+        _last.update(asked=asked, found=_sections(sheet, times, lines, title))
+    return _last['found'] and [dict(s) for s in _last['found']]
+
+
+def _sections(sheet, times, lines, title):
     x = unpack(sheet['parts'], len(times))
+    if x.shape[1] != SOUND + HARMONY + COLOUR + HEARD + SAME:
+        return None
     words, L = lyric_features(lines, times + [sheet['end']], title)
     w = _load()
-    out = np.mean([_network(x, words, L, net) for net in w['nets']], axis=0)
+    clues = _clues(x, words, L)
+    out = np.mean([_network(clues, net) for net in w['nets']], axis=0, dtype=np.float64)
+    out[:, 3] += w['before_chorus'][0 if words.any() else 1]
     starts, kinds = parts_mod.divide(out, w['lengths'], w['follows'], *w['weights'])
     return [{'t': 0.0 if a == 0 else times[a], 'name': name} for a, name in zip(starts, names_of(kinds))]
