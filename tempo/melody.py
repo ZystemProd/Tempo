@@ -5,8 +5,9 @@ find() goes from the separated vocals to notes in three steps:
 * listen(): the pitch of the voice every 16 ms, with the network SwiftF0 (Lars Nieradzik, MIT licence), and how
   likely a new syllable starts there, with a small network of our own, trained on the vocadito recordings (CC BY 4.0).
   See assets/melody-LICENSE.txt.
-* segment(): the notes that explain this best. A line of timed lyrics that got fewer notes than it has syllables
-  is searched again with a sharper ear for new syllables.
+* segment(): the notes that explain this best. Singers slide up to a note and fall off it, so those parts count less;
+  notes in the chord and the key, and notes that start on a beat, are more likely. A line of timed lyrics that got
+  fewer notes than it has syllables is searched again with a sharper ear for new syllables.
 * on_beats(): the notes on the beats of the lead sheet.
 
 A melody is a list of [tick, ticks, midi], sorted and without overlaps. There are 12 ticks in a beat, counted from the
@@ -184,44 +185,105 @@ def _peaks(x, reach=2):
     return np.where(x >= top, x, -99.0)
 
 
-def segment(pitch, sure, new, tune, inside=None, more=0.0):
-    """The most likely notes: [(first frame, last frame + 1, midi), ...]. Every frame is part of a note or of a rest.
-    It costs something when the pitch is not that of the note, and when a new note starts where no syllable seems to.
-    more: added to `new`, to find more notes there."""
+# The settings of segment(), chosen on twelve songs of the RWC Music Database (used for testing only, nothing of it is
+# in Tempo) and checked on eleven others. They are far from exact: small changes make no difference.
+STEP_COST, FAR, SILENT = 1.1, 1.0, 0.63  # a frame: for each semitone beside the note, at most, and when nobody sings
+SLIDE_IN, IN_COST = 0.32, 0.16  # sliding up to a note: how much a semitone counts then, and what every frame of it costs
+FALL_OFF, OFF_COST = 0.4, 0.15  # the same for the end of a note
+ANOTHER, FIRST, AGAIN = 6.3, 4.2, 4.6  # another note, a note after a rest, the same note once more
+REST, STOP = 1.0, 0.63  # a frame of rest while somebody sings, and going to a rest
+ON_BEAT = 1.5  # a note that starts on a beat or halfway between two
+COLOUR, STRANGE = 0.7, 4.7  # a note that is not in the chord, and one that is not in the key either
+
+
+def fitting(n, chords, inside):
+    """What a note costs that does not fit the chord or the key: (frames, 12). chords: [(seconds, notes from C), ...]
+    The notes of the chords just before and after count as in the key, for songs that change key."""
+    if inside is None:
+        inside = range(12)
+    out = np.full((n, 12), STRANGE, dtype=np.float64)
+    out[:, sorted(inside)] = COLOUR if chords else 0.0
+    spans = [(t, end, sorted(tones)) for (t, tones), (end, _) in zip(chords, list(chords[1:]) + [(n * STEP, ())])]
+    for around, cost in ((3.0, COLOUR), (0.0, 0.0)):
+        for t, end, tones in spans:
+            out[max(0, int((t - around) / STEP)):int((end + around) / STEP), tones] = cost
+    return out
+
+
+def near_beats(n, beats):
+    """How close every frame is to a beat or to halfway between two, 0..1. Singers are often a little late."""
+    beats = np.asarray(beats, dtype=np.float64)
+    if len(beats) < 2:
+        return np.zeros(n)
+    half = 2 if np.median(np.diff(beats)) >= 0.4 else 1
+    t = np.arange(n) * STEP
+    at = np.interp(t, beats, np.arange(len(beats))) * half
+    length = np.interp(t, beats[:-1], np.diff(beats)) / half
+    return np.exp(-0.5 * (((at - np.round(at)) * length - 0.03) / 0.05) ** 2)
+
+
+def segment(pitch, sure, new, tune, fit, beat, more=0.0):
+    """The most likely notes: [(first frame, last frame + 1, midi), ...]. Every frame is part of a note or of a rest,
+    and a note has three parts: sliding up to it, the note itself, and falling off. It costs something when the pitch
+    is not that of the note, but less in the first and last part, and when a new note starts where no syllable seems to.
+    fit, beat: from fitting() and near_beats(). more: added to `new`, to find more notes there."""
     K = np.arange(36, 89)
-    n, rest = len(pitch), len(K)
-    same = np.arange(rest)
-    voiced = np.clip((sure - 0.2) / 0.6, 0, 1)
-    note = np.minimum(np.abs((_midi(pitch) - tune)[:, None] - K), 1.0) * voiced[:, None] + 0.6 * (1 - voiced)[:, None]
-    strange = np.array([0.0 if inside is None or k % 12 in inside else 1.0 for k in K])
-    L = 2.0 * np.clip(_peaks(new) + 1.0 + more, 0, 5)
-    cost = np.r_[np.full(rest, 1e3), 0.0]
-    back = np.zeros((n, rest + 1), dtype=np.int16)
-    begins = np.zeros((n, rest), dtype=bool)
+    n, m = len(pitch), len(K)
+    same, rest = np.arange(m), 3 * m
+    voiced = np.clip((sure - 0.2) / 0.6, 0, 1)[:, None]
+    away = (_midi(pitch) - tune)[:, None] - K
+    silent = SILENT * (1 - voiced)
+    note = np.minimum(STEP_COST * np.abs(away), FAR) * voiced + silent
+    inn = np.where((away > 0.7) | (away < -3.5), FAR, np.minimum(SLIDE_IN * STEP_COST * np.abs(away) + IN_COST, FAR))
+    inn = inn * voiced + silent + np.where((away > 0.7) | (away < -3.5), IN_COST, 0.0)
+    off = np.where(away > 0.7, FAR, np.minimum(FALL_OFF * STEP_COST * np.abs(away) + OFF_COST, FAR))
+    off = off * voiced + silent + np.where(away > 0.7, OFF_COST, 0.0)
+    voiced = voiced[:, 0]
+    clear = np.clip(_peaks(new) + 1.0 + more, 0, 5)
+    on = np.maximum(ANOTHER - 2 * clear - ON_BEAT * beat, 0.05)
+    first = np.maximum(FIRST - clear - ON_BEAT * beat, 0.0)
+    again = np.where(clear > 0, np.maximum(AGAIN - 2 * clear - ON_BEAT * beat, -3.0), 1e5)
+    strange = fit[:, K % 12]
+    A, B, C, Z = np.full(m, 1e6), np.full(m, 1e6), np.full(m, 1e6), 0.0
+    back = np.zeros((n, rest + 1), dtype=np.int16)  # the state before; NEW is added when a note begins
+    NEW = 1000
     for t in range(n):
-        last = int(cost[:rest].argmin())
-        value = cost[last] + max(5.0 - L[t], 0.05)  # another note
-        after = cost[rest] + max(3.0 - 0.5 * L[t], 0.0)
-        source = last
-        if after < value:
-            value, source = after, rest
-        again = cost[:rest] + (max(4.0 - L[t], -3.0) if L[t] > 0 else 1e3)  # the same note once more
-        repeat = again < value
-        value = np.where(repeat, again, value) + strange
-        stay = cost[:rest] <= value
-        begins[t] = ~stay
-        back[t, :rest] = np.where(stay, same, np.where(repeat, same, source))
-        stop = cost[last] + 1.0
-        back[t, rest] = last if stop < cost[rest] else rest
-        cost = np.r_[np.where(stay, cost[:rest], value) + note[t], min(stop, cost[rest]) + voiced[t]]
-        cost -= cost.min()
-    out, k, end = [], int(cost.argmin()), n
+        end, last = B, same + m  # the cheapest way to end every note here
+        last = np.where(C < end, same + 2 * m, last)
+        end = np.minimum(end, C)
+        last = np.where(A + 1.0 < end, same, last)
+        end = np.minimum(end, A + 1.0)
+        one = int(end.argmin())
+        kept, end[one] = end[one], np.inf
+        two = int(end.argmin())
+        other = end[two]
+        end[one] = kept
+        value, source = np.full(m, kept + on[t]), np.full(m, last[one])
+        value[one], source[one] = other + on[t], last[two]
+        after = Z + first[t]
+        source = np.where(after <= value, rest, source)
+        value = np.minimum(after, value)
+        repeat = end + again[t] < value
+        source = np.where(repeat, last, source) + NEW
+        value = np.where(repeat, end + again[t], value) + strange[t]
+        back[t, :m] = np.where(A <= value, same, source)
+        x, b = np.where(A < B, A, B), np.where(A < B, same, same + m)
+        back[t, m:2 * m] = np.where(value < x, source, b)
+        back[t, 2 * m:rest] = np.where(B < C, same + m, same + 2 * m)
+        stop = kept + STOP
+        back[t, rest] = last[one] if stop < Z else rest
+        A, B, C, Z = (np.minimum(A, value) + inn[t], np.minimum(x, value) + note[t], np.minimum(B, C) + off[t],
+                      min(Z, stop) + REST * voiced[t])
+        low = min(A.min(), B.min(), C.min(), Z)
+        A, B, C, Z = A - low, B - low, C - low, Z - low
+    out, end = [], n
+    k = int(np.concatenate([A, B, C, [Z]]).argmin())
     for t in range(n - 1, -1, -1):
         b = int(back[t, k])
-        if k < rest and begins[t, k]:
-            out.append((t, end, int(K[k])))
-            end = t
-        elif b != k:
+        if k < rest and b >= NEW:
+            out.append((t, end, int(K[k % m])))
+            end, b = t, b - NEW
+        elif b != k and k == rest:
             end = t
         k = b
     return [(a, b, q) for a, b, q in out[::-1] if b - a >= 4 and (sure[a:b] > 0.5).sum() >= 3]
@@ -229,14 +291,15 @@ def segment(pitch, sure, new, tune, inside=None, more=0.0):
 
 # ---------------------------------------------------------------- the words
 def _with_words(find, frames, lines):
-    """find(more) -> notes. lines: [(seconds, text), ...]. Listen harder in the lines with too few notes."""
+    """find(more) -> notes. lines: [(seconds, text), ...]. Listen harder in the lines with too few notes for
+    the words: with one note missing, every later word of the line ends up under the wrong note."""
     more = np.zeros(frames)
     lang = words.language(' '.join(text for _, text in lines))
     times = [t for t, _ in lines] + [frames * STEP]
     todo = [(t - 0.3, min(end, t + 12) - 0.3, len(words.syllables(re.sub(r'\([^)]*\)', '', text), lang)))
             for (t, text), end in zip(lines, times[1:]) if text.strip()]
     notes = find(more)
-    for _ in range(5):
+    for _ in range(4):
         at = np.array([a * STEP for a, _, _ in notes])
         short = [(a, b) for a, b, n in todo if ((at >= a) & (at < b)).sum() < n]
         if not short:
@@ -314,16 +377,18 @@ def on_beats(notes, beats):
     return out, begins
 
 
-def find(voice, beats, key='', tune=0.0, lines=()):
+def find(voice, beats, key='', tune=0.0, lines=(), chords=()):
     """voice: the separated vocals, float32 at SR. beats: from the lead sheet, in seconds. tune: how far the band is
-    from A = 440, in semitones. lines: timed lyrics [(seconds, text), ...]. -> what on_beats() returns"""
+    from A = 440, in semitones. lines: timed lyrics [(seconds, text), ...]. chords: [(seconds, its notes
+    counted from C), ...]. -> what on_beats() returns"""
     voice = np.asarray(voice, dtype=np.float32)
     if len(voice) < SR or np.abs(voice).max() < 1e-3:
         return [], []
     pitch, sure, new = listen(voice)
     inside = scale(key)
     tuning = _drift(pitch, sure, tune, inside)
-    notes = _with_words(lambda more: segment(pitch, sure, new, tuning, inside, more), len(pitch), sorted(lines))
+    fit, beat = fitting(len(pitch), chords, inside), near_beats(len(pitch), beats)
+    notes = _with_words(lambda more: segment(pitch, sure, new, tuning, fit, beat, more), len(pitch), sorted(lines))
     clear = lambda a: int(round(100 / (1 + np.exp(-1.0 - new[max(0, a - 3):a + 4].max()))))
     out = on_beats([(a * STEP, b * STEP, m, clear(a)) for a, b, m in notes], beats)
     progress.tick()

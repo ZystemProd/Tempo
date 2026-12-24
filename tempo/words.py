@@ -160,7 +160,7 @@ def align(lines, notes, end):
         for x in items:
             fit = 0.8 * (1 - clear) + 2.0 * np.maximum(0, np.maximum(x['from'] - 0.3 - at, at - x['until'] - 0.2))
             if x['first']:
-                fit += 1.2 * np.maximum(0, np.abs(at - x['from']) - 0.35) + 0.3 * (1 - rest)
+                fit += 4.0 * np.maximum(0, np.abs(at - x['from']) - 0.35) + 2.0 * (1 - rest)  # a line starts after a breath
             inside = breath if x['inside'] else 0 * breath
             before = best - skip - inside
             least = np.minimum.accumulate(before)[:-1]

@@ -18,7 +18,7 @@ import numpy as np
 from . import beats as beats_mod, chords as chords_mod, naming, parts as parts_mod, progress
 from .singing import _add_melody
 
-VERSION = 7
+VERSION = 8
 # Below this certainty (see chords.certainty) a chord gets a dotted line. On seven real songs that was 1 in 12
 # chords; almost half of those were wrong, and they were half of all the wrong ones.
 SURE = 0.5
